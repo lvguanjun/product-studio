@@ -39,17 +39,8 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Run Ruff lint
-        run: uv run ruff check .
-
-      - name: Run Ruff format check
-        run: uv run ruff format --check .
-
-      - name: Run Pyright
-        run: uv run pyright
-
-      - name: Run Pytest
-        run: uv run pytest
+      - name: Run repository checks
+        run: ./scripts/check.sh
 
   docker:
     name: Build & Publish Container Image

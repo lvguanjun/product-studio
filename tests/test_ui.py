@@ -518,7 +518,7 @@ def test_mobile_dock_state_and_compact_balance_label() -> None:
         == "$0.40"
     )
     assert (
-        _run_node_eval('ui.formatCompactBalanceLabel({ configured: false })')
+        _run_node_eval("ui.formatCompactBalanceLabel({ configured: false })")
         == "未配置"
     )
 
@@ -773,6 +773,14 @@ def test_responsive_css_and_js_ergonomics(
     assert "mobileActionDock" in studio_js
     assert "promptDisclosureToggle" in studio_js
     assert "!isMobileViewport()" in studio_js
+
+
+def test_user_facing_static_copy_avoids_deprecated_glossary_synonyms() -> None:
+    for filename in ("index.html", "studio.js", "ui_logic.js"):
+        content = (STATIC_DIR / filename).read_text(encoding="utf-8")
+        assert "模板" not in content, (
+            f"{filename} should use '场景预设' (Scene Preset) instead of '模板'"
+        )
 
 
 @pytest.mark.node

@@ -11,3 +11,11 @@ Uses the default five canonical triage labels (`needs-triage`, `needs-info`, `re
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+
+### Verification
+
+Before committing or finishing a task, run `./scripts/check.sh` (mirrors CI: Ruff lint/format, Pyright, and Pytest including Node and Chrome layout smoke tests).
+
+### Coding standards & UI tests
+
+Read `CODING_STANDARDS.md` during code review or when editing `src/product_studio/static/` (pure logic lives in `ui_logic.js`; tests live in `tests/test_ui.py` and `tests/test_ui_browser.py`).
