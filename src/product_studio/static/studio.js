@@ -31,6 +31,8 @@ let isConfigLoaded = false;
 let builtInPresets = [];
 let customPresets = [];
 let activePresetId = "aliexpress_white";
+let activeTab = "batch";
+let isPromptEditorOpen = false;
 let queueItems = [];
 let historyItems = [];
 let isBatchRunning = false;
@@ -48,11 +50,55 @@ let activeDialogMode = "confirm";
 let focusReturnEl = null;
 let pendingUndoAction = null;
 let elapsedTickTimer = null;
+let headerResizeObserver = null;
+let lockedScrollY = null;
+
+const MOBILE_MEDIA_QUERY = "(max-width: 768px)";
 
 function syncHeaderHeight() {
   const headerEl = document.getElementById("studioHeader");
   if (!headerEl) return;
   document.documentElement.style.setProperty("--header-height", `${headerEl.offsetHeight}px`);
+}
+
+function isMobileViewport() {
+  return typeof window.matchMedia === "function" && window.matchMedia(MOBILE_MEDIA_QUERY).matches;
+}
+
+function syncOverlayScrollLock() {
+  const drawerOpen = document.getElementById("advancedDrawerBackdrop").classList.contains("open");
+  const compareOpen = document.getElementById("compareModal").classList.contains("open");
+  const dialogOpen = document.getElementById("appDialog").classList.contains("open");
+  const balanceSheetOpen =
+    isMobileViewport() && !document.getElementById("balancePopover").hidden;
+  const shouldLock = drawerOpen || compareOpen || dialogOpen || balanceSheetOpen;
+  const isLocked = document.body.classList.contains("overlay-open");
+  if (shouldLock && !isLocked) {
+    lockedScrollY = window.scrollY || window.pageYOffset || 0;
+    document.body.style.top = `-${lockedScrollY}px`;
+    document.documentElement.classList.add("overlay-open");
+    document.body.classList.add("overlay-open");
+  } else if (!shouldLock && isLocked) {
+    document.documentElement.classList.remove("overlay-open");
+    document.body.classList.remove("overlay-open");
+    const restoreY = lockedScrollY;
+    lockedScrollY = null;
+    document.body.style.top = "";
+    if (typeof restoreY === "number") {
+      window.scrollTo(0, restoreY);
+    }
+  }
+}
+
+function syncMobileDockVisibility() {
+  const dock = document.getElementById("mobileActionDock");
+  if (!dock) return;
+  const dockState = UI.computeMobileDockState({
+    activeTab,
+    batchCount: queueItems.length,
+  });
+  dock.hidden = !dockState.visible;
+  document.body.classList.toggle("has-mobile-dock", dockState.visible);
 }
 
 function escapeHtml(str) {
@@ -62,9 +108,7 @@ function escapeHtml(str) {
 }
 
 function formatUsd(amount, digits = 2) {
-  const num = Number(amount);
-  if (!Number.isFinite(num)) return "$0.00";
-  return `$${num.toFixed(digits)}`;
+  return UI.formatUsd(amount, digits);
 }
 
 function isGenerationDisabled() {
@@ -136,6 +180,7 @@ function openAppDialog({ title, message, detail = "", mode = "confirm", defaultV
 
     const dialog = document.getElementById("appDialog");
     dialog.classList.add("open");
+    syncOverlayScrollLock();
     requestAnimationFrame(() => {
       if (mode === "prompt") {
         inputEl.focus();
@@ -151,7 +196,7 @@ function confirmAppDialog() {
   if (activeDialogMode === "prompt") {
     const val = document.getElementById("appDialogInput").value.trim();
     if (!val) {
-      showToast("请输入模板名称");
+      showToast("请输入场景预设名称");
       document.getElementById("appDialogInput").focus();
       return;
     }
@@ -164,6 +209,7 @@ function confirmAppDialog() {
 function resolveAppDialog(result) {
   const dialog = document.getElementById("appDialog");
   dialog.classList.remove("open");
+  syncOverlayScrollLock();
   const resolver = activeDialogResolver;
   activeDialogResolver = null;
   if (focusReturnEl && typeof focusReturnEl.focus === "function") {
@@ -251,8 +297,46 @@ function togglePromptSize() {
   const textarea = document.getElementById("promptInput");
   const btn = document.getElementById("togglePromptSizeBtn");
   const expanded = textarea.classList.toggle("expanded");
-  btn.textContent = expanded ? "收起高度" : "展开编辑区";
+  btn.textContent = expanded ? "收起高度" : "展开高度";
   btn.setAttribute("aria-expanded", expanded ? "true" : "false");
+}
+
+function setPromptEditorOpen(nextOpen, { focus = false } = {}) {
+  isPromptEditorOpen = Boolean(nextOpen);
+  const shell = document.getElementById("promptDisclosure");
+  const toggleBtn = document.getElementById("promptDisclosureToggle");
+  const body = document.getElementById("promptEditorBody");
+  if (shell) shell.classList.toggle("is-open", isPromptEditorOpen);
+  if (toggleBtn) toggleBtn.setAttribute("aria-expanded", isPromptEditorOpen ? "true" : "false");
+  if (body) body.hidden = !isPromptEditorOpen;
+  syncPromptEditorState();
+  if (isPromptEditorOpen && focus) {
+    requestAnimationFrame(() => {
+      const input = document.getElementById("promptInput");
+      if (input) input.focus();
+    });
+  }
+}
+
+function togglePromptEditor() {
+  setPromptEditorOpen(!isPromptEditorOpen);
+}
+
+function requireNonEmptyPrompt(emptyMessage) {
+  const promptText = document.getElementById("promptInput").value.trim();
+  if (!promptText) {
+    showToast(emptyMessage);
+    setPromptEditorOpen(true, { focus: true });
+    return "";
+  }
+  return promptText;
+}
+
+function applyActionButtonState(button, { className, disabled, label }) {
+  if (!button) return;
+  button.className = className;
+  button.disabled = disabled;
+  button.textContent = label;
 }
 
 function isStaleBalanceSnapshot(current, incoming) {
@@ -297,9 +381,27 @@ function renderBalancePopover(nextBalance) {
 function toggleBalancePopover(forceOpen) {
   const btn = document.getElementById("balanceStatus");
   const pop = document.getElementById("balancePopover");
+  const backdrop = document.getElementById("balanceBackdrop");
+  const wasOpen = !pop.hidden;
   const nextOpen = typeof forceOpen === "boolean" ? forceOpen : pop.hidden;
   pop.hidden = !nextOpen;
+  if (backdrop) backdrop.hidden = !nextOpen;
   btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  const isMobileSheet = nextOpen && isMobileViewport();
+  pop.setAttribute("role", isMobileSheet ? "dialog" : "region");
+  if (isMobileSheet) {
+    pop.setAttribute("aria-modal", "true");
+    requestAnimationFrame(() => {
+      const closeBtn = document.getElementById("closeBalanceSheetBtn");
+      if (closeBtn) closeBtn.focus();
+    });
+  } else {
+    pop.removeAttribute("aria-modal");
+    if (wasOpen && !nextOpen && isMobileViewport()) {
+      btn.focus();
+    }
+  }
+  syncOverlayScrollLock();
 }
 
 function updateBalanceUI(nextBalance, options = {}) {
@@ -310,16 +412,21 @@ function updateBalanceUI(nextBalance, options = {}) {
   balanceState = nextBalance;
   const pillEl = document.getElementById("balanceStatus");
   const pillTextEl = document.getElementById("balanceStatusText");
+  const compactTextEl = document.getElementById("balanceStatusCompact");
   const bannerEl = document.getElementById("balanceBanner");
   const bannerTextEl = document.getElementById("balanceBannerText");
 
   renderBalancePopover(nextBalance);
+  if (compactTextEl) {
+    compactTextEl.textContent = UI.formatCompactBalanceLabel(nextBalance);
+  }
 
   if (!nextBalance.configured) {
     pillEl.className = "pill balance-pill err";
     pillTextEl.textContent = "未配置 API_KEY";
     bannerEl.classList.remove("show");
     syncToolbarUI();
+    syncHeaderHeight();
     return;
   }
 
@@ -345,6 +452,7 @@ function updateBalanceUI(nextBalance, options = {}) {
   }
   syncToolbarUI();
   updateAllCardButtons();
+  syncHeaderHeight();
 }
 
 async function refreshBalance() {
@@ -415,8 +523,8 @@ function renderPresets() {
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "preset-del-btn";
-      delBtn.setAttribute("aria-label", `删除模板 ${preset.name}`);
-      delBtn.title = "删除模板";
+      delBtn.setAttribute("aria-label", `删除场景预设 ${preset.name}`);
+      delBtn.title = "删除场景预设";
       delBtn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
       delBtn.onclick = () => deleteCustomPreset(preset);
       wrapper.appendChild(delBtn);
@@ -436,7 +544,7 @@ function deleteCustomPreset(preset) {
   } else {
     renderPresets();
   }
-  showToast(`已删除模板“${preset.name}”`, {
+  showToast(`已删除场景预设“${preset.name}”`, {
     actionLabel: "撤销",
     onAction: () => {
       customPresets = prevList;
@@ -444,7 +552,7 @@ function deleteCustomPreset(preset) {
       activePresetId = prevActive;
       renderPresets();
       syncPromptEditorState();
-      showToast("已恢复模板");
+      showToast("已恢复场景预设");
     },
   });
 }
@@ -484,23 +592,20 @@ function resetPromptToPreset() {
 }
 
 async function saveCustomPreset() {
-  const text = document.getElementById("promptInput").value.trim();
-  if (!text) {
-    showToast("提示词不能为空");
-    return;
-  }
+  const text = requireNonEmptyPrompt("提示词不能为空");
+  if (!text) return;
   const name = await openAppDialog({
-    title: "保存为自定义模板",
+    title: "保存为场景预设",
     message: "给当前提示词起一个便于识别的名称，后续可一键复用：",
     mode: "prompt",
-    defaultValue: "我的白底模板",
-    confirmLabel: "保存模板",
+    defaultValue: "我的白底预设",
+    confirmLabel: "保存预设",
   });
   if (!name) return;
   const newPreset = {
     id: "custom_" + Date.now(),
     name,
-    tag: "自定义模板",
+    tag: "自定义预设",
     description: text.slice(0, 64) + (text.length > 64 ? "…" : ""),
     prompt: text,
     custom: true,
@@ -511,18 +616,23 @@ async function saveCustomPreset() {
   document.getElementById("activePresetDesc").textContent = newPreset.description;
   renderPresets();
   syncPromptEditorState();
-  showToast(`已保存模板“${name}”`);
+  showToast(`已保存场景预设“${name}”`);
 }
 
 function syncPromptEditorState() {
   const text = document.getElementById("promptInput").value;
-  document.getElementById("promptCharCount").textContent = `${text.length} 字符`;
   const activePreset = getActivePreset();
-  const modified = activePreset
-    ? UI.isPromptModified(text, activePreset.prompt)
-    : text.trim().length > 0;
-  document.getElementById("promptModifiedBadge").hidden = !modified;
-  document.getElementById("resetPromptBtn").disabled = !modified || !activePreset;
+  const disclosureState = UI.computePromptDisclosureState({
+    isOpen: isPromptEditorOpen,
+    currentText: text,
+    presetPrompt: activePreset ? activePreset.prompt : "",
+    presetName: activePreset ? activePreset.name : "",
+  });
+  document.getElementById("promptCharCount").textContent = `${disclosureState.charCount} 字符`;
+  document.getElementById("promptSummaryPreset").textContent = disclosureState.summaryPresetName;
+  document.getElementById("promptDisclosureAction").textContent = disclosureState.toggleActionLabel;
+  document.getElementById("promptModifiedBadge").hidden = !disclosureState.isModified;
+  document.getElementById("resetPromptBtn").disabled = !disclosureState.isModified || !activePreset;
 }
 
 function coerceAdvancedFieldValue(field, value) {
@@ -649,6 +759,7 @@ function openAdvancedDrawer() {
   focusReturnEl = document.activeElement;
   toggleBalancePopover(false);
   document.getElementById("advancedDrawerBackdrop").classList.add("open");
+  syncOverlayScrollLock();
   requestAnimationFrame(() => document.getElementById("closeAdvancedBtn").focus());
 }
 
@@ -656,6 +767,7 @@ function closeAdvancedDrawer() {
   const backdrop = document.getElementById("advancedDrawerBackdrop");
   if (!backdrop.classList.contains("open")) return;
   backdrop.classList.remove("open");
+  syncOverlayScrollLock();
   if (focusReturnEl && typeof focusReturnEl.focus === "function") {
     focusReturnEl.focus();
     focusReturnEl = null;
@@ -712,6 +824,8 @@ async function initApp() {
     const balanceEl = document.getElementById("balanceStatus");
     balanceEl.className = "pill balance-pill err";
     document.getElementById("balanceStatusText").textContent = "余额读取失败";
+    const compactTextEl = document.getElementById("balanceStatusCompact");
+    if (compactTextEl) compactTextEl.textContent = "异常";
     document.getElementById("initErrorText").textContent =
       "无法连接到后端服务（请确认本地服务已启动并已完成访问验证），预设场景与预算暂不可用。";
     initBanner.hidden = false;
@@ -919,14 +1033,19 @@ function syncToolbarUI() {
   const exportSplitWrap = document.getElementById("exportSplitWrap");
   const batchExportBtn = document.getElementById("batchExportBtn");
   const exportMenuBtn = document.getElementById("exportMenuBtn");
+  const mobileRunBtn = document.getElementById("mobileRunBatchBtn");
+  const mobileExportBtn = document.getElementById("mobileBatchExportBtn");
   const exportVariantClass =
     BUTTON_VARIANT_CLASS[toolbarState.exportButton.variant] || "btn";
-
-  batchExportBtn.disabled = toolbarState.exportButton.disabled;
-  batchExportBtn.className = exportVariantClass;
-  batchExportBtn.textContent = isBatchExporting && batchExportProgressText
+  const exportLabel = isBatchExporting && batchExportProgressText
     ? batchExportProgressText
     : toolbarState.exportButton.label;
+
+  applyActionButtonState(batchExportBtn, {
+    className: exportVariantClass,
+    disabled: toolbarState.exportButton.disabled,
+    label: exportLabel,
+  });
 
   if (exportSplitWrap && exportMenuBtn) {
     exportMenuBtn.hidden = !toolbarState.exportSplitVisible;
@@ -942,9 +1061,23 @@ function syncToolbarUI() {
   retryFailedBtn.style.display = toolbarState.retryFailedVisible ? "inline-flex" : "none";
   retryFailedBtn.disabled = generationDisabled;
 
-  runBtn.className = BUTTON_VARIANT_CLASS[toolbarState.runButton.variant] || "btn";
-  runBtn.disabled = toolbarState.runButton.disabled;
-  runBtn.textContent = toolbarState.runButton.label;
+  const runVariantClass = BUTTON_VARIANT_CLASS[toolbarState.runButton.variant] || "btn";
+  applyActionButtonState(runBtn, {
+    className: `${runVariantClass} toolbar-primary-action`,
+    disabled: toolbarState.runButton.disabled,
+    label: toolbarState.runButton.label,
+  });
+  applyActionButtonState(mobileRunBtn, {
+    className: runVariantClass,
+    disabled: toolbarState.runButton.disabled,
+    label: toolbarState.runButton.label,
+  });
+  applyActionButtonState(mobileExportBtn, {
+    className: exportVariantClass,
+    disabled: toolbarState.exportButton.disabled,
+    label: exportLabel,
+  });
+  syncMobileDockVisibility();
   syncRunningTimer();
 }
 
@@ -1059,11 +1192,7 @@ async function processOneItem(item) {
 
 async function runSingleItem(uid) {
   if (!guardGenerationAllowed()) return;
-  const promptText = document.getElementById("promptInput").value.trim();
-  if (!promptText) {
-    showToast("生成提示词不能为空");
-    return;
-  }
+  if (!requireNonEmptyPrompt("生成提示词不能为空")) return;
   const item = queueItems.find((entry) => entry.uid === uid);
   if (!item || item.status === "running") return;
   await processOneItem(item);
@@ -1077,11 +1206,7 @@ async function startOrStopBatch() {
     return;
   }
   if (!guardGenerationAllowed()) return;
-  const promptText = document.getElementById("promptInput").value.trim();
-  if (!promptText) {
-    showToast("请先输入生成提示词");
-    return;
-  }
+  if (!requireNonEmptyPrompt("请先输入生成提示词")) return;
   let targets = queueItems.filter((item) => item.status === "pending" || item.status === "error");
   if (targets.length === 0 && queueItems.length > 0) {
     const settings = readAdvancedSettings();
@@ -1320,8 +1445,10 @@ function openCompareModal(uid) {
   const item = queueItems.find((entry) => entry.uid === uid);
   if (!item || !item.result) return;
   focusReturnEl = document.activeElement;
+  toggleBalancePopover(false);
   renderCompareModalForQueue(item);
   document.getElementById("compareModal").classList.add("open");
+  syncOverlayScrollLock();
   requestAnimationFrame(() => document.getElementById("closeModalBtn").focus());
 }
 
@@ -1329,6 +1456,7 @@ function openHistoryPreviewModal(index) {
   const item = historyItems[index];
   if (!item) return;
   focusReturnEl = document.activeElement;
+  toggleBalancePopover(false);
   activeCompareMode = "history";
   activeCompareUid = String(index);
 
@@ -1353,6 +1481,7 @@ function openHistoryPreviewModal(index) {
   nextBtn.disabled = index >= historyItems.length - 1;
 
   document.getElementById("compareModal").classList.add("open");
+  syncOverlayScrollLock();
   requestAnimationFrame(() => document.getElementById("closeModalBtn").focus());
 }
 
@@ -1381,6 +1510,7 @@ function closeModal() {
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
   activeCompareUid = null;
+  syncOverlayScrollLock();
   if (focusReturnEl && typeof focusReturnEl.focus === "function") {
     focusReturnEl.focus();
     focusReturnEl = null;
@@ -1388,7 +1518,8 @@ function closeModal() {
 }
 
 function switchTab(tab) {
-  const isBatch = tab === "batch";
+  activeTab = tab === "history" ? "history" : "batch";
+  const isBatch = activeTab === "batch";
   const tabBatch = document.getElementById("tabBatch");
   const tabHistory = document.getElementById("tabHistory");
   tabBatch.classList.toggle("active", isBatch);
@@ -1397,6 +1528,8 @@ function switchTab(tab) {
   tabHistory.setAttribute("aria-selected", !isBatch ? "true" : "false");
   document.getElementById("batchView").style.display = isBatch ? "flex" : "none";
   document.getElementById("historyView").style.display = !isBatch ? "flex" : "none";
+  toggleBalancePopover(false);
+  syncMobileDockVisibility();
   if (!isBatch) loadHistory();
 }
 
@@ -1417,7 +1550,7 @@ async function loadHistory() {
     grid.innerHTML = "";
     historyItems.forEach((item, index) => {
       const card = document.createElement("article");
-      card.className = "item-card";
+      card.className = "item-card history-card";
       card.innerHTML = `
         <div class="item-header">
           <span class="item-title" title="${escapeHtml(item.orig_name)}">${escapeHtml(item.orig_name)}</span>
@@ -1433,9 +1566,9 @@ async function loadHistory() {
           <div>${escapeHtml(UI.formatResultSummary(item))}</div>
         </div>
         <div class="item-footer">
-          <span class="tabular" style="font-size:11px;color:var(--text-3);">${new Date(item.created_at * 1000).toLocaleString()}</span>
+          <span class="tabular history-card-time">${new Date(item.created_at * 1000).toLocaleString()}</span>
           <div class="item-footer-group">
-            <button class="btn btn-sm" type="button" onclick="openHistoryPreviewModal(${index})">质检大图</button>
+            <button class="btn btn-sm history-preview-btn" type="button" onclick="openHistoryPreviewModal(${index})">质检大图</button>
             <a class="btn btn-sm btn-primary" href="${item.url}" download="${escapeHtml(UI.deriveExportFilename(item))}">下载</a>
           </div>
         </div>
@@ -1565,31 +1698,49 @@ function bindStudioEvents() {
       if (event.key === "Escape") return closeAdvancedDrawer();
       return trapDialogTab(event, document.getElementById("advancedDrawer"));
     }
+    const balancePopover = document.getElementById("balancePopover");
+    if (balancePopover && !balancePopover.hidden && isMobileViewport()) {
+      if (event.key === "Escape") return toggleBalancePopover(false);
+      return trapDialogTab(event, balancePopover);
+    }
     if (event.key === "Escape") {
       toggleBalancePopover(false);
       toggleExportMenu(false);
     } else if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
-      if (queueItems.length > 0 && !isBatchRunning) {
+      if (activeTab === "batch" && queueItems.length > 0 && !isBatchRunning) {
         event.preventDefault();
         startOrStopBatch();
       }
     }
   });
 
-  window.addEventListener("resize", syncHeaderHeight);
+  const headerEl = document.getElementById("studioHeader");
+  if (headerEl && typeof ResizeObserver === "function") {
+    headerResizeObserver = new ResizeObserver(() => syncHeaderHeight());
+    headerResizeObserver.observe(headerEl);
+  }
+  window.addEventListener("resize", () => {
+    syncHeaderHeight();
+    syncOverlayScrollLock();
+    syncToolbarUI();
+  });
 }
 
 window.ProductStudioApp = {
   boot() {
     bindStudioEvents();
     loadInspectPreferences();
+    setPromptEditorOpen(false);
+    syncMobileDockVisibility();
     syncHeaderHeight();
     initApp();
   },
 };
 function supportsFolderExport() {
   return Boolean(
-    window.isSecureContext && typeof window.showDirectoryPicker === "function"
+    !isMobileViewport() &&
+      window.isSecureContext &&
+      typeof window.showDirectoryPicker === "function"
   );
 }
 

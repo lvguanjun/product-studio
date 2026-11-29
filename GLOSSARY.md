@@ -39,3 +39,7 @@ _Avoid_: Display name, clean filename
 **Global Defaults**:
 The server-persisted generation and export settings (model, quality, concurrency, export size, and export format) shared across all browsers, updated only when explicitly saved.
 _Avoid_: Browser settings, local config, cached preferences
+
+**Scene Preset**:
+A built-in or user-saved prompt configuration selected for a **Batch** to define how **Source Images** are transformed into **Product Images**.
+_Avoid_: Template, style preset, prompt template

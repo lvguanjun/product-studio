@@ -451,6 +451,78 @@ def test_export_items_to_directory_avoids_overwrites_tracks_progress_and_tolerat
     assert data["abortSummary"]["saved"] == 0
 
 
+@pytest.mark.node
+def test_prompt_disclosure_state_defaults_collapsed_and_tracks_modification() -> None:
+    collapsed_clean = _run_node_eval(
+        """ui.computePromptDisclosureState({
+            isOpen: false,
+            currentText: "Pure white background",
+            presetPrompt: "Pure white background",
+            presetName: "速卖通白底主图（推荐）",
+        })"""
+    )
+    assert collapsed_clean == {
+        "isModified": False,
+        "charCount": 21,
+        "summaryPresetName": "速卖通白底主图（推荐）",
+        "toggleActionLabel": "展开",
+    }
+
+    collapsed_dirty = _run_node_eval(
+        """ui.computePromptDisclosureState({
+            isOpen: false,
+            currentText: "Pure white background with soft shadow",
+            presetPrompt: "Pure white background",
+            presetName: "速卖通白底主图（推荐）",
+        })"""
+    )
+    assert collapsed_dirty["isModified"] is True
+    assert collapsed_dirty["charCount"] == 38
+    assert collapsed_dirty["toggleActionLabel"] == "展开"
+
+    empty_prompt = _run_node_eval(
+        """ui.computePromptDisclosureState({
+            isOpen: true,
+            currentText: "   ",
+            presetPrompt: "Pure white background",
+            presetName: "",
+        })"""
+    )
+    assert empty_prompt["isModified"] is True
+    assert empty_prompt["summaryPresetName"] == "自定义提示词"
+    assert empty_prompt["toggleActionLabel"] == "收起"
+
+
+@pytest.mark.node
+def test_mobile_dock_state_and_compact_balance_label() -> None:
+    assert not _run_node_eval(
+        'ui.computeMobileDockState({ activeTab: "batch", batchCount: 0 }).visible'
+    )
+    assert _run_node_eval(
+        'ui.computeMobileDockState({ activeTab: "batch", batchCount: 2 }).visible'
+    )
+    assert not _run_node_eval(
+        'ui.computeMobileDockState({ activeTab: "history", batchCount: 2 }).visible'
+    )
+
+    assert (
+        _run_node_eval(
+            'ui.formatCompactBalanceLabel({ configured: true, remaining_usd: 12.345, status: "ok", disabled: false })'
+        )
+        == "$12.35"
+    )
+    assert (
+        _run_node_eval(
+            'ui.formatCompactBalanceLabel({ configured: true, remaining_usd: 0.4, status: "disabled", disabled: true })'
+        )
+        == "$0.40"
+    )
+    assert (
+        _run_node_eval('ui.formatCompactBalanceLabel({ configured: false })')
+        == "未配置"
+    )
+
+
 class _IdOrderParser(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -635,6 +707,72 @@ def test_removes_developer_noise_and_keeps_sticky_toolbar_css(
     assert "预处理：" not in html
     assert "position: sticky;" in html
     assert re.search(r"\.toolbar[\s\S]*?position:\s*sticky", html)
+
+
+def test_progressive_prompt_disclosure_and_responsive_shell_markup(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    html, parser = _parse_index_html(ui_client, auth_headers)
+    by_id = {elem_id: (tag, attrs) for elem_id, tag, attrs in parser.elements}
+
+    viewport_metas = [
+        attrs.get("content") or ""
+        for tag, attrs in parser.tags
+        if tag == "meta" and attrs.get("name") == "viewport"
+    ]
+    assert any("viewport-fit=cover" in content for content in viewport_metas)
+
+    assert "promptDisclosure" in by_id
+    assert "promptDisclosureToggle" in by_id
+    assert "promptEditorBody" in by_id
+    assert "promptSummaryPreset" in by_id
+    assert "hidden" in by_id["promptEditorBody"][1]
+    assert by_id["promptDisclosureToggle"][1].get("aria-expanded") == "false"
+
+    assert "mobileActionDock" in by_id
+    assert "mobileRunBatchBtn" in by_id
+    assert "mobileBatchExportBtn" in by_id
+    assert "hidden" in by_id["mobileActionDock"][1]
+
+    assert "balanceBackdrop" in by_id
+    assert "closeBalanceSheetBtn" in by_id
+    assert "balanceStatusCompact" in by_id
+
+    assert "modalNavGroup" in by_id
+    ids = [elem_id for elem_id, _, _ in parser.elements]
+    assert ids.index("sliderStage") < ids.index("modalPrevBtn")
+    assert ids.index("modalPrevBtn") < ids.index("modalNextBtn")
+    assert ids.index("modalNextBtn") < ids.index("modalDownloadLink")
+    assert "场景预设" in html
+
+
+def test_responsive_css_and_js_ergonomics(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    css = (STATIC_DIR / "studio.css").read_text(encoding="utf-8")
+    studio_js = (STATIC_DIR / "studio.js").read_text(encoding="utf-8")
+
+    assert "100dvh" in css
+    assert "85dvh" in css
+    assert "safe-area-inset-bottom" in css
+    assert "safe-area-inset-left" in css
+    assert "safe-area-inset-right" in css
+    assert "font-size: 16px" in css
+    assert 'input[type="text"],\n  .prompt-editor-shell textarea' in css
+    assert "body.overlay-open" in css
+    assert "html.overlay-open" in css
+    assert ".mobile-action-dock" in css
+    assert "z-index: 25;" in css
+    assert "#historyGrid" in css
+    assert "repeat(2, minmax(0, 1fr))" in css
+    assert "scroll-snap-type: x proximity" in css
+
+    assert "ResizeObserver" in studio_js
+    assert "setPromptEditorOpen" in studio_js
+    assert "syncOverlayScrollLock" in studio_js
+    assert "mobileActionDock" in studio_js
+    assert "promptDisclosureToggle" in studio_js
+    assert "!isMobileViewport()" in studio_js
 
 
 @pytest.mark.node

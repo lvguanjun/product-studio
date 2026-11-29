@@ -123,6 +123,42 @@
     return normalizedCurrent !== normalizedPreset;
   }
 
+  function computePromptDisclosureState({
+    isOpen = false,
+    currentText = "",
+    presetPrompt = "",
+    presetName = "",
+  } = {}) {
+    const rawText = String(currentText || "");
+    const isModified = isPromptModified(rawText, presetPrompt);
+    const trimmedName = String(presetName || "").trim();
+    return {
+      isModified,
+      charCount: rawText.length,
+      summaryPresetName: trimmedName || "自定义提示词",
+      toggleActionLabel: isOpen ? "收起" : "展开",
+    };
+  }
+
+  function computeMobileDockState({ activeTab = "batch", batchCount = 0 } = {}) {
+    return {
+      visible: activeTab === "batch" && Number(batchCount) > 0,
+    };
+  }
+
+  function formatUsd(amount, digits = 2) {
+    const num = Number(amount);
+    if (!Number.isFinite(num)) return `$${(0).toFixed(digits)}`;
+    return `$${num.toFixed(digits)}`;
+  }
+
+  function formatCompactBalanceLabel(balance) {
+    if (!balance || !balance.configured) {
+      return "未配置";
+    }
+    return formatUsd(balance.remaining_usd, 2);
+  }
+
   function hasCustomAdvancedSettings(current, defaults) {
     if (!current || !defaults) return false;
     const keys = Object.keys(defaults);
@@ -380,6 +416,10 @@
     resolvePrimaryExportMode,
     computeToolbarState,
     isPromptModified,
+    computePromptDisclosureState,
+    computeMobileDockState,
+    formatUsd,
+    formatCompactBalanceLabel,
     hasCustomAdvancedSettings,
     computeAdvancedDrawerState,
     shouldConfirmClearQueue,

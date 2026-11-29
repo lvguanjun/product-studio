@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>速卖通白底主图 · 批量工作室</title>
   <meta name="theme-color" content="#18181b" />
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
@@ -28,16 +28,21 @@
       <div class="balance-wrap">
         <button class="pill balance-pill" id="balanceStatus" type="button" aria-expanded="false" aria-controls="balancePopover" onclick="toggleBalancePopover()">
           <span class="dot" aria-hidden="true"></span>
-          <span id="balanceStatusText">余额读取中...</span>
+          <span class="balance-label-full" id="balanceStatusText">余额读取中...</span>
+          <span class="balance-label-compact" id="balanceStatusCompact">...</span>
         </button>
+        <div class="sheet-backdrop" id="balanceBackdrop" hidden onclick="toggleBalancePopover(false)"></div>
         <div class="balance-popover" id="balancePopover" role="region" aria-label="本月预算与余额详情" hidden>
-          <h2>本月预算与估算</h2>
+          <div class="balance-popover-head">
+            <h2>本月预算与估算</h2>
+            <button class="btn btn-sm balance-sheet-close" id="closeBalanceSheetBtn" type="button" onclick="toggleBalancePopover(false)">关闭</button>
+          </div>
           <dl class="balance-kv" id="balancePopoverList"></dl>
           <p class="balance-popover-note">基于官方单价实时估算，实际账单以上游控制台为准。</p>
         </div>
       </div>
       <span class="pill err" id="gatewayStatus" hidden role="status"><span class="dot" aria-hidden="true"></span>服务异常</span>
-      <button class="btn btn-sm settings-btn" id="advancedSettingsBtn" type="button" aria-haspopup="dialog" aria-controls="advancedDrawer" onclick="openAdvancedDrawer()">
+      <button class="btn btn-sm settings-btn" id="advancedSettingsBtn" type="button" aria-haspopup="dialog" aria-controls="advancedDrawer" aria-label="高级设置" onclick="openAdvancedDrawer()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <line x1="4" y1="6" x2="20" y2="6" />
           <circle cx="9" cy="6" r="2" fill="currentColor" />
@@ -46,7 +51,7 @@
           <line x1="4" y1="18" x2="20" y2="18" />
           <circle cx="11" cy="18" r="2" fill="currentColor" />
         </svg>
-        <span>高级设置</span>
+        <span class="settings-btn-label">高级设置</span>
         <span class="dirty-dot" id="advancedDirtyDot" hidden title="当前页面有未保存的临时参数修改"></span>
       </button>
     </div>
@@ -66,26 +71,45 @@
   <main>
     <section class="workspace" id="batchView" role="tabpanel" aria-labelledby="tabBatch">
       <div class="panel prompt-panel">
-        <div class="deck-head">
-          <h2 class="preset-title">出图场景与提示词</h2>
-          <span class="preset-active-desc" id="activePresetDesc">选择场景即填入对应提示词，可随时在下方直接修改</span>
-        </div>
+        <h2 class="preset-title">出图场景预设</h2>
+        <span class="preset-active-desc" id="activePresetDesc">选择场景预设即填入对应提示词，需要时可展开微调</span>
         <div class="preset-grid" id="presetGrid" role="group" aria-label="出图场景预设"></div>
-        <div class="prompt-editor-shell">
-          <div class="prompt-editor-head">
-            <label class="prompt-editor-label" for="promptInput">
-              <span>生成提示词</span>
-              <span class="prompt-editor-hint">可按特殊商品直接微调或重写</span>
+        <div class="prompt-editor-shell" id="promptDisclosure">
+          <button
+            class="prompt-disclosure-toggle"
+            id="promptDisclosureToggle"
+            type="button"
+            aria-expanded="false"
+            aria-controls="promptEditorBody"
+            onclick="togglePromptEditor()"
+          >
+            <span class="prompt-disclosure-main">
+              <span class="prompt-disclosure-title">微调提示词</span>
+              <span class="prompt-summary-preset" id="promptSummaryPreset">速卖通白底主图（推荐）</span>
               <span class="modified-badge" id="promptModifiedBadge" hidden>已修改</span>
-            </label>
-            <div class="prompt-editor-tools">
+            </span>
+            <span class="prompt-disclosure-meta">
               <span class="prompt-char-count" id="promptCharCount">0 字符</span>
-              <button class="btn btn-sm btn-ghost" id="togglePromptSizeBtn" type="button" onclick="togglePromptSize()" aria-expanded="false">展开编辑区</button>
-              <button class="btn btn-sm" id="resetPromptBtn" type="button" onclick="resetPromptToPreset()" disabled>恢复默认</button>
-              <button class="btn btn-sm" id="savePresetBtn" type="button" onclick="saveCustomPreset()">+ 存为模板</button>
+              <span class="prompt-disclosure-action" id="promptDisclosureAction">展开</span>
+              <svg class="prompt-disclosure-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </span>
+          </button>
+          <div class="prompt-editor-body" id="promptEditorBody" hidden>
+            <div class="prompt-editor-head">
+              <label class="prompt-editor-label" for="promptInput">
+                <span>生成提示词</span>
+                <span class="prompt-editor-hint">可按特殊商品直接微调或重写</span>
+              </label>
+              <div class="prompt-editor-tools">
+                <button class="btn btn-sm btn-ghost" id="togglePromptSizeBtn" type="button" onclick="togglePromptSize()" aria-expanded="false">展开高度</button>
+                <button class="btn btn-sm" id="resetPromptBtn" type="button" onclick="resetPromptToPreset()" disabled>恢复默认</button>
+                <button class="btn btn-sm" id="savePresetBtn" type="button" onclick="saveCustomPreset()">+ 存为场景预设</button>
+              </div>
             </div>
+            <textarea id="promptInput" rows="4" placeholder="选择上方场景预设即可自动填充，也可以直接补充对角度、光影、保留文字的具体要求..."></textarea>
           </div>
-          <textarea id="promptInput" rows="4" placeholder="选择上方场景即可自动填充，也可以直接补充对角度、光影、保留文字的具体要求..."></textarea>
         </div>
       </div>
 
@@ -121,9 +145,9 @@
             </div>
           </div>
           <div class="toolbar-actions">
-            <button class="btn btn-primary" id="runBatchBtn" type="button" onclick="startOrStopBatch()">开始批量生成</button>
+            <button class="btn btn-primary toolbar-primary-action" id="runBatchBtn" type="button" onclick="startOrStopBatch()">开始批量生成</button>
             <button class="btn btn-sm" id="retryFailedBtn" type="button" onclick="retryFailedItems()" style="display:none;">重试失败项</button>
-            <div class="split-btn" id="exportSplitWrap">
+            <div class="split-btn toolbar-primary-action" id="exportSplitWrap">
               <button class="btn" id="batchExportBtn" type="button" onclick="triggerPrimaryExport()" disabled>打包下载 ZIP</button>
               <button class="btn split-btn-toggle" id="exportMenuBtn" type="button" hidden disabled aria-haspopup="menu" aria-expanded="false" aria-controls="exportMenu" aria-label="更多导出方式" onclick="toggleExportMenu()">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -186,6 +210,11 @@
       <div class="card-grid" id="historyGrid"></div>
     </section>
   </main>
+
+  <div class="mobile-action-dock" id="mobileActionDock" role="region" aria-label="批量主操作" hidden>
+    <button class="btn btn-primary" id="mobileRunBatchBtn" type="button" onclick="startOrStopBatch()">开始批量生成</button>
+    <button class="btn" id="mobileBatchExportBtn" type="button" onclick="triggerPrimaryExport()" disabled>打包下载 ZIP</button>
+  </div>
 
   <div class="drawer-backdrop" id="advancedDrawerBackdrop" onclick="if (event.target === this) closeAdvancedDrawer()">
     <aside class="drawer-panel" id="advancedDrawer" role="dialog" aria-modal="true" aria-labelledby="advancedDrawerTitle" aria-label="高级设置">
@@ -256,8 +285,6 @@
       <div class="modal-head">
         <h2 class="modal-head-title" id="modalTitle">原图 / 白底成品 细节对比</h2>
         <div class="modal-head-actions">
-          <button class="btn btn-sm" id="modalPrevBtn" type="button" onclick="stepCompareModal(-1)" hidden>上一张</button>
-          <button class="btn btn-sm" id="modalNextBtn" type="button" onclick="stepCompareModal(1)" hidden>下一张</button>
           <button class="btn btn-sm" id="closeModalBtn" type="button" onclick="closeModal()">关闭</button>
         </div>
       </div>
@@ -288,8 +315,16 @@
           </div>
         </div>
         <input type="range" min="0" max="100" value="50" class="slider-range" id="compareSlider" aria-label="对比分割线位置" oninput="updateSlider(this.value)" />
-        <div class="modal-foot-row">
+        <div class="modal-meta-row">
           <span id="modalMetaText" class="tabular" style="font-size:12px; color:var(--text-3);"></span>
+        </div>
+      </div>
+      <div class="modal-foot-row">
+        <div class="modal-nav-group" id="modalNavGroup">
+          <button class="btn btn-sm" id="modalPrevBtn" type="button" onclick="stepCompareModal(-1)" hidden>上一张</button>
+          <button class="btn btn-sm" id="modalNextBtn" type="button" onclick="stepCompareModal(1)" hidden>下一张</button>
+        </div>
+        <div class="modal-download-group">
           <a id="modalDownloadLink" class="btn btn-sm btn-primary" download>下载当前成品图</a>
         </div>
       </div>
