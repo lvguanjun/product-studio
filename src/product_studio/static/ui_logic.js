@@ -251,10 +251,34 @@
     const text = String(rawHeader).trim();
     if (!text) return null;
     const numeric = Number(text);
-    if (Number.isFinite(numeric) && numeric > 0) {
-      return Math.ceil(numeric);
+    if (Number.isFinite(numeric) && numeric >= 0) {
+      return numeric === 0 ? 0 : Math.ceil(numeric);
     }
     return null;
+  }
+
+  function formatRateLimitError(msg, errorCode, retryAfterSeconds) {
+    const lower = msg.toLowerCase();
+    if (
+      errorCode === "INSUFFICIENT_QUOTA" ||
+      lower.includes("insufficient_quota") ||
+      lower.includes("exceeded your current quota")
+    ) {
+      return "上游账户额度不足（429）：请检查 API Key 余额或账单上限。";
+    }
+    if (errorCode === "UPSTREAM_QUEUE_TIMEOUT") {
+      if (msg) return msg;
+      return retryAfterSeconds !== null && retryAfterSeconds > 0
+        ? `上游排队等待超时（429）：请约 ${retryAfterSeconds} 秒后重试失败项。`
+        : "上游排队等待超时（429）：请稍后重试失败项。";
+    }
+    if (retryAfterSeconds === 0) {
+      return "上游限流（429）：当前可立即重试失败项，或降低并发数。";
+    }
+    if (retryAfterSeconds !== null) {
+      return `上游限流（429）：请约 ${retryAfterSeconds} 秒后重试失败项，或降低并发数。`;
+    }
+    return "请求过于频繁（429）：请降低并发数或稍等几秒后重试失败项。";
   }
 
   function formatFriendlyError(rawMessage, statusCode, options) {
@@ -263,40 +287,37 @@
     const opts = options && typeof options === "object" ? options : {};
     const errorCode = String(opts.errorCode || "").trim().toUpperCase();
     const retryAfterSeconds = parseRetryAfterSeconds(opts.retryAfterSeconds);
-    if (code === 401 || msg.includes("401")) {
+    if (code === 401) {
       return "鉴权失败（401）：请检查访问密钥或重新登录后重试。";
     }
-    if (code === 402 || msg.includes("402") || msg.includes("余额")) {
+    if (code === 402) {
       return msg || "余额已触及禁用阈值，请调整预算后再试。";
     }
-    if (code === 429 || msg.includes("429")) {
-      const lower = msg.toLowerCase();
-      if (
-        errorCode === "INSUFFICIENT_QUOTA" ||
-        lower.includes("insufficient_quota") ||
-        lower.includes("exceeded your current quota") ||
-        msg.includes("上游账户额度不足")
-      ) {
-        return "上游账户额度不足（429）：请检查 API Key 余额或账单上限。";
-      }
-      if (errorCode === "UPSTREAM_QUEUE_TIMEOUT") {
-        return msg || (retryAfterSeconds !== null
-          ? `上游排队等待超时（429）：请约 ${retryAfterSeconds} 秒后重试失败原图。`
-          : "上游排队等待超时（429）：请稍后重试失败原图。");
-      }
-      if (retryAfterSeconds !== null) {
-        return `上游限流（429）：请约 ${retryAfterSeconds} 秒后重试失败原图，或降低并发数。`;
-      }
-      if (msg.startsWith("上游限流（429）：")) {
-        return msg;
-      }
-      return "请求过于频繁（429）：请降低并发数或稍等几秒后重试失败项。";
+    if (code === 429 || errorCode === "INSUFFICIENT_QUOTA" || errorCode === "UPSTREAM_QUEUE_TIMEOUT" || errorCode === "UPSTREAM_RATE_LIMITED") {
+      return formatRateLimitError(msg, errorCode, retryAfterSeconds);
     }
-    if (code === 504 || msg.includes("超时")) {
+    if (code === 504) {
       return "单张生成超时（504）：服务繁忙，可点击“重试”重新生成。";
     }
-    if (code === 502 || code === 503 || msg.includes("502") || msg.includes("503")) {
+    if (code === 502 || code === 503) {
       return "上游服务暂时不可用，请稍后重试。";
+    }
+    if (!code) {
+      if (msg.includes("401")) {
+        return "鉴权失败（401）：请检查访问密钥或重新登录后重试。";
+      }
+      if (msg.includes("402") || msg.includes("余额")) {
+        return msg || "余额已触及禁用阈值，请调整预算后再试。";
+      }
+      if (msg.includes("429")) {
+        return formatRateLimitError(msg, errorCode, retryAfterSeconds);
+      }
+      if (msg.includes("超时")) {
+        return "单张生成超时（504）：服务繁忙，可点击“重试”重新生成。";
+      }
+      if (msg.includes("502") || msg.includes("503")) {
+        return "上游服务暂时不可用，请稍后重试。";
+      }
     }
     if (!msg) return "生成失败，请点击重试。";
     return msg.length > 160 ? msg.slice(0, 160) + "…" : msg;

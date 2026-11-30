@@ -148,14 +148,11 @@ def _parse_reset_duration_header(raw: str) -> float | None:
     return max(0.0, total)
 
 
-def compute_retry_delay_seconds(
+def _parse_explicit_retry_delay_seconds(
     headers: Mapping[str, str] | None,
-    attempt: int,
     *,
-    max_backoff_seconds: float,
-    jitter_fn: Callable[[], float] = random.random,
     wall_clock: Callable[[], float] = time.time,
-) -> float:
+) -> float | None:
     if headers:
         retry_after_raw = _get_header_ci(headers, "retry-after")
         if retry_after_raw is not None:
@@ -178,6 +175,20 @@ def compute_retry_delay_seconds(
                 reset_candidates.append(parsed_reset)
         if reset_candidates:
             return max(reset_candidates)
+    return None
+
+
+def compute_retry_delay_seconds(
+    headers: Mapping[str, str] | None,
+    attempt: int,
+    *,
+    max_backoff_seconds: float,
+    jitter_fn: Callable[[], float] = random.random,
+    wall_clock: Callable[[], float] = time.time,
+) -> float:
+    explicit_delay = _parse_explicit_retry_delay_seconds(headers, wall_clock=wall_clock)
+    if explicit_delay is not None:
+        return explicit_delay
 
     base_delay = BASE_BACKOFF_SECONDS * (2**attempt)
     jitter = max(0.0, min(1.0, float(jitter_fn())))
@@ -288,16 +299,13 @@ class UpstreamGate:
         if local_wait > 0:
             return max(1, math.ceil(local_wait))
         headers = getattr(response, "headers", None)
-        if headers:
-            header_delay = compute_retry_delay_seconds(
-                headers,
-                0,
-                max_backoff_seconds=self._config.max_backoff_seconds,
-                jitter_fn=lambda: 0.0,
-                wall_clock=self._wall_clock,
-            )
-            if header_delay > 0:
-                return max(1, math.ceil(header_delay))
+        explicit_delay = _parse_explicit_retry_delay_seconds(
+            headers, wall_clock=self._wall_clock
+        )
+        if explicit_delay is not None:
+            if explicit_delay <= 0:
+                return 0
+            return max(1, math.ceil(explicit_delay))
         return None
 
     async def _sleep_within_budget(
@@ -377,29 +385,26 @@ class UpstreamGate:
             should_retry = False
             try:
                 response = await dispatch()
-                if not is_retryable_status(
+                if is_retryable_status(
                     response.status_code
-                ) or is_insufficient_quota_response(response):
+                ) and not is_insufficient_quota_response(response):
+                    headers = getattr(response, "headers", None)
+                    delay = compute_retry_delay_seconds(
+                        headers,
+                        attempt,
+                        max_backoff_seconds=self._config.max_backoff_seconds,
+                        jitter_fn=self._jitter,
+                        wall_clock=self._wall_clock,
+                    )
+                    self._cooldown_until = max(
+                        self._cooldown_until, self._clock() + delay
+                    )
+                    should_retry = attempt < self._config.max_retries
+                if not should_retry:
                     if on_final_response is not None:
                         on_final_response(response)
                     return response
-
-                headers = getattr(response, "headers", None)
-                delay = compute_retry_delay_seconds(
-                    headers,
-                    attempt,
-                    max_backoff_seconds=self._config.max_backoff_seconds,
-                    jitter_fn=self._jitter,
-                    wall_clock=self._wall_clock,
-                )
-                self._cooldown_until = max(self._cooldown_until, self._clock() + delay)
-                if attempt >= self._config.max_retries:
-                    if on_final_response is not None:
-                        on_final_response(response)
-                    return response
-                should_retry = True
             finally:
                 semaphore.release()
 
-            if should_retry:
-                attempt += 1
+            attempt += 1

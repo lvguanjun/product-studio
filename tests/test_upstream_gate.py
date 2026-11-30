@@ -580,6 +580,20 @@ def _make_png_bytes(color: tuple[int, int, int] = (255, 0, 0)) -> bytes:
     return buf.getvalue()
 
 
+def _post_generate(
+    client: TestClient,
+    headers: dict[str, str],
+    *,
+    filename: str = "cup.png",
+) -> Any:
+    return client.post(
+        "/api/generate",
+        headers=headers,
+        files={"file": (filename, _make_png_bytes(), "image/png")},
+        data={"prompt": "white background"},
+    )
+
+
 def test_generate_endpoint_retries_429_and_succeeds(
     tmp_path: Path,
     api_env: dict[str, str],
@@ -617,12 +631,7 @@ def test_generate_endpoint_retries_429_and_succeeds(
         new_callable=AsyncMock,
         side_effect=responses,
     ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cup.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+        resp = _post_generate(client, api_env)
 
     assert resp.status_code == 200
     assert mock_post.await_count == 2
@@ -656,12 +665,7 @@ def test_generate_endpoint_returns_retry_after_when_429_exhausted_and_fast_fails
         new_callable=AsyncMock,
         return_value=rate_limited,
     ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cup.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+        resp = _post_generate(client, api_env)
 
     assert resp.status_code == 429
     assert mock_post.await_count == 2
@@ -686,12 +690,7 @@ def test_generate_endpoint_returns_retry_after_when_429_exhausted_and_fast_fails
         new_callable=AsyncMock,
         return_value=quota_error,
     ) as mock_quota_post:
-        quota_resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cup.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+        quota_resp = _post_generate(client, api_env)
 
     assert quota_resp.status_code == 429
     assert mock_quota_post.await_count == 1
@@ -733,12 +732,7 @@ def test_generate_endpoint_rechecks_balance_after_acquiring_gate_slot(
         "product_studio.app.httpx.AsyncClient.post",
         new_callable=AsyncMock,
     ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cup.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+        resp = _post_generate(client, api_env)
 
     assert resp.status_code == 402
     assert resp.json()["code"] == "BALANCE_BELOW_THRESHOLD"
@@ -773,20 +767,10 @@ def test_generate_endpoint_returns_429_with_retry_after_on_queue_timeout(
             payload={"data": [{"b64_json": fake_png_b64}]},
         ),
     ) as mock_post:
-        first = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cup.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+        first = _post_generate(client, api_env)
         assert first.status_code == 200
 
-        second = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cup2.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+        second = _post_generate(client, api_env, filename="cup2.png")
 
     assert second.status_code == 429
     assert second.json()["code"] == "UPSTREAM_QUEUE_TIMEOUT"
@@ -811,6 +795,19 @@ def test_retry_after_hint_uses_remaining_cooldown_without_reapplying_elapsed_hea
         )
         clock.now += 8.0
         assert gate.retry_after_seconds_for(resp) == 1
+
+        clock.now += 5.0
+        zero_resp = await gate.execute(
+            lambda: asyncio.sleep(
+                0, _FakeResponse(status_code=429, headers={"Retry-After": "0"})
+            )
+        )
+        assert gate.retry_after_seconds_for(zero_resp) == 0
+
+        unrelated_header_resp = _FakeResponse(
+            status_code=429, headers={"Content-Type": "application/json"}
+        )
+        assert gate.retry_after_seconds_for(unrelated_header_resp) is None
 
     asyncio.run(scenario())
 

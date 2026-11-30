@@ -9,6 +9,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, TypedDict, cast
 
@@ -208,6 +209,16 @@ class _BalanceThresholdExceededError(Exception):
     def __init__(self, balance: dict[str, Any]) -> None:
         self.balance = balance
         super().__init__(str(balance.get("disabled_reason") or "余额不足"))
+
+
+@dataclass(frozen=True)
+class _ChargedGenerationOutcome:
+    b64_image: str
+    usage: dict[str, Any]
+    cost_usd: float
+    cost_source: str
+    created_at: int
+    balance: dict[str, Any]
 
 
 def _balance_disabled_response(balance: dict[str, Any]) -> JSONResponse:
@@ -462,38 +473,35 @@ async def generate_image(
             raise _BalanceThresholdExceededError(latest_balance)
 
     item_id = uuid.uuid4().hex[:12]
-    created_at = int(time.time())
-    charged_usage: dict[str, Any] = {}
-    charged_cost: tuple[float, str] | None = None
-    updated_balance: dict[str, Any] | None = None
-    parsed_payload: dict[str, Any] | None = None
+    charged_outcome: _ChargedGenerationOutcome | None = None
 
     def _record_charge_before_slot_release(upstream_response: httpx.Response) -> None:
-        nonlocal \
-            charged_usage, \
-            charged_cost, \
-            updated_balance, \
-            parsed_payload, \
-            created_at
+        nonlocal charged_outcome
         if upstream_response.status_code != 200:
             return
         body = upstream_response.json()
         data_items = body.get("data") or []
-        if not data_items or not data_items[0].get("b64_json"):
-            parsed_payload = body
+        b64_image = data_items[0].get("b64_json") if data_items else None
+        if not b64_image:
             return
-        parsed_payload = body
-        charged_usage = body.get("usage") or {}
-        cost_usd_val, cost_source_val = calculate_generation_cost(model, charged_usage)
-        created_at = int(time.time())
-        charged_cost = (cost_usd_val, cost_source_val)
-        updated_balance = ledger.record_charge(
+        usage_payload = body.get("usage") or {}
+        cost_usd_val, cost_source_val = calculate_generation_cost(model, usage_payload)
+        recorded_at = int(time.time())
+        balance_after_charge = ledger.record_charge(
             api_key,
             item_id=item_id,
             model=model,
             cost_usd=cost_usd_val,
             cost_source=cost_source_val,
-            created_at=created_at,
+            created_at=recorded_at,
+        )
+        charged_outcome = _ChargedGenerationOutcome(
+            b64_image=b64_image,
+            usage=usage_payload,
+            cost_usd=cost_usd_val,
+            cost_source=cost_source_val,
+            created_at=recorded_at,
+            balance=balance_after_charge,
         )
 
     try:
@@ -553,19 +561,15 @@ async def generate_image(
                 content={"code": "UPSTREAM_RATE_LIMITED", "detail": detail_text},
                 headers=rate_limit_headers,
             )
-        error_headers: dict[str, str] | None = None
         raise HTTPException(
             status_code=response.status_code,
             detail=detail_text,
-            headers=error_headers,
         )
 
-    payload = parsed_payload if parsed_payload is not None else response.json()
-    data_list = payload.get("data") or []
-    if not data_list or not data_list[0].get("b64_json"):
+    if charged_outcome is None:
         raise HTTPException(status_code=502, detail="API 未返回图片数据")
 
-    raw_generated = base64.b64decode(data_list[0]["b64_json"])
+    raw_generated = base64.b64decode(charged_outcome.b64_image)
     final_bytes, ext, mime_type, final_dims = postprocess_output(
         raw_generated, export_size=export_size, export_format=export_format
     )
@@ -584,11 +588,6 @@ async def generate_image(
     saved_path.write_bytes(final_bytes)
 
     elapsed = round(time.time() - started_at, 2)
-    usage = charged_usage if charged_cost is not None else (payload.get("usage") or {})
-    if charged_cost is not None:
-        cost_usd, cost_source = charged_cost
-    else:
-        cost_usd, cost_source = calculate_generation_cost(model, usage)
     key_fingerprint = compute_key_fingerprint(api_key)
 
     meta = {
@@ -603,27 +602,18 @@ async def generate_image(
         "model": model,
         "quality": quality,
         "elapsed": elapsed,
-        "usage": usage,
-        "cost_usd": cost_usd,
-        "cost_source": cost_source,
+        "usage": charged_outcome.usage,
+        "cost_usd": charged_outcome.cost_usd,
+        "cost_source": charged_outcome.cost_source,
         "key_fingerprint": key_fingerprint,
         "preprocess": preprocess_report,
-        "created_at": created_at,
+        "created_at": charged_outcome.created_at,
     }
     (output_dir / f"{item_id}.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    if updated_balance is None:
-        updated_balance = ledger.record_charge(
-            api_key,
-            item_id=item_id,
-            model=model,
-            cost_usd=cost_usd,
-            cost_source=cost_source,
-            created_at=created_at,
-        )
-    return JSONResponse({**meta, "balance": updated_balance})
+    return JSONResponse({**meta, "balance": charged_outcome.balance})
 
 
 @router.get("/api/outputs/{filename}")

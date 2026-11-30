@@ -293,21 +293,27 @@ def test_batch_cost_estimation_and_friendly_errors_without_preprocess_tags() -> 
     )
     assert "429" in friendly_with_wait
     assert "12 秒" in friendly_with_wait
-    # Re-formatting an already formatted 429 message must preserve the wait hint
-    assert (
-        _run_node_eval(f"ui.formatFriendlyError({json.dumps(friendly_with_wait)})")
-        == friendly_with_wait
+    assert "重试失败项" in friendly_with_wait
+
+    friendly_immediate = _run_node_eval(
+        'ui.formatFriendlyError("API 返回错误 (429): rate limit", 429, { retryAfterSeconds: 0 })'
     )
+    assert "429" in friendly_immediate
+    assert "立即重试失败项" in friendly_immediate
+
+    friendly_with_1401_in_text = _run_node_eval(
+        'ui.formatFriendlyError("API 返回错误 (429): Limit 1401 requests exceeded", 429, { errorCode: "UPSTREAM_RATE_LIMITED", retryAfterSeconds: 5 })'
+    )
+    assert "429" in friendly_with_1401_in_text
+    assert "5 秒" in friendly_with_1401_in_text
+    assert "鉴权" not in friendly_with_1401_in_text
 
     friendly_quota = _run_node_eval(
-        'ui.formatFriendlyError("API 返回错误 (429): Billing limit reached", 429, { errorCode: "INSUFFICIENT_QUOTA" })'
+        'ui.formatFriendlyError("API 返回错误 (429): Billing limit 1401 reached", 429, { errorCode: "INSUFFICIENT_QUOTA" })'
     )
     assert "额度" in friendly_quota or "余额" in friendly_quota
     assert "并发" not in friendly_quota
-    assert (
-        _run_node_eval(f"ui.formatFriendlyError({json.dumps(friendly_quota)})")
-        == friendly_quota
-    )
+    assert "鉴权" not in friendly_quota
 
     friendly_queue_timeout = _run_node_eval(
         'ui.formatFriendlyError("上游排队或限流冷却等待超时，请约 15 秒后重试", 429, { errorCode: "UPSTREAM_QUEUE_TIMEOUT", retryAfterSeconds: 15 })'
