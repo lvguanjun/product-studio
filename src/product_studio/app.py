@@ -47,6 +47,12 @@ from product_studio.settings import (
     ModelId,
     SettingsStore,
 )
+from product_studio.upstream_gate import (
+    GateQueueTimeoutError,
+    UpstreamGate,
+    is_insufficient_quota_response,
+    load_upstream_gate_config_from_env,
+)
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
@@ -192,6 +198,27 @@ def get_balance_ledger(request: Request) -> BalanceLedger:
 
 def get_settings_store(request: Request) -> SettingsStore:
     return cast(SettingsStore, request.app.state.settings_store)
+
+
+def get_upstream_gate(request: Request) -> UpstreamGate:
+    return cast(UpstreamGate, request.app.state.upstream_gate)
+
+
+class _BalanceThresholdExceededError(Exception):
+    def __init__(self, balance: dict[str, Any]) -> None:
+        self.balance = balance
+        super().__init__(str(balance.get("disabled_reason") or "余额不足"))
+
+
+def _balance_disabled_response(balance: dict[str, Any]) -> JSONResponse:
+    return JSONResponse(
+        status_code=402,
+        content={
+            "code": "BALANCE_BELOW_THRESHOLD",
+            "detail": balance["disabled_reason"],
+            "balance": balance,
+        },
+    )
 
 
 def get_access_key() -> str:
@@ -386,6 +413,7 @@ async def generate_image(
     prompt: Annotated[str, Form()],
     output_dir: Annotated[Path, Depends(get_output_dir)],
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
+    upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
     model: Annotated[ModelId, Form()] = "gpt-image-2.5-sunburst",
     quality: Annotated[str, Form()] = "medium",
     size: Annotated[str, Form()] = "1024x1024",
@@ -400,14 +428,7 @@ async def generate_image(
 
     current_balance = ledger.get_status(api_key)
     if current_balance["disabled"]:
-        return JSONResponse(
-            status_code=402,
-            content={
-                "code": "BALANCE_BELOW_THRESHOLD",
-                "detail": current_balance["disabled_reason"],
-                "balance": current_balance,
-            },
-        )
+        return _balance_disabled_response(current_balance)
 
     raw_upload = await file.read()
     if not raw_upload:
@@ -435,14 +456,69 @@ async def generate_image(
     if cf_aig_token:
         headers["cf-aig-authorization"] = f"Bearer {cf_aig_token}"
 
+    def _recheck_balance_before_dispatch() -> None:
+        latest_balance = ledger.get_status(api_key)
+        if latest_balance["disabled"]:
+            raise _BalanceThresholdExceededError(latest_balance)
+
+    item_id = uuid.uuid4().hex[:12]
+    created_at = int(time.time())
+    charged_usage: dict[str, Any] = {}
+    charged_cost: tuple[float, str] | None = None
+    updated_balance: dict[str, Any] | None = None
+    parsed_payload: dict[str, Any] | None = None
+
+    def _record_charge_before_slot_release(upstream_response: httpx.Response) -> None:
+        nonlocal \
+            charged_usage, \
+            charged_cost, \
+            updated_balance, \
+            parsed_payload, \
+            created_at
+        if upstream_response.status_code != 200:
+            return
+        body = upstream_response.json()
+        data_items = body.get("data") or []
+        if not data_items or not data_items[0].get("b64_json"):
+            parsed_payload = body
+            return
+        parsed_payload = body
+        charged_usage = body.get("usage") or {}
+        cost_usd_val, cost_source_val = calculate_generation_cost(model, charged_usage)
+        created_at = int(time.time())
+        charged_cost = (cost_usd_val, cost_source_val)
+        updated_balance = ledger.record_charge(
+            api_key,
+            item_id=item_id,
+            model=model,
+            cost_usd=cost_usd_val,
+            cost_source=cost_source_val,
+            created_at=created_at,
+        )
+
     try:
         async with httpx.AsyncClient(timeout=180.0) as client:
-            response = await client.post(
-                f"{base_url}/images/edits",
-                headers=headers,
-                data=form_data,
-                files={"image": ("input.jpg", processed_bytes, "image/jpeg")},
+            response = await upstream_gate.execute(
+                lambda: client.post(
+                    f"{base_url}/images/edits",
+                    headers=headers,
+                    data=form_data,
+                    files={"image": ("input.jpg", processed_bytes, "image/jpeg")},
+                ),
+                before_dispatch=_recheck_balance_before_dispatch,
+                on_final_response=_record_charge_before_slot_release,
             )
+    except _BalanceThresholdExceededError as exc:
+        return _balance_disabled_response(exc.balance)
+    except GateQueueTimeoutError as exc:
+        return JSONResponse(
+            status_code=429,
+            content={
+                "code": "UPSTREAM_QUEUE_TIMEOUT",
+                "detail": str(exc),
+            },
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        )
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="网关生成超时，请稍后重试") from exc
     except Exception as exc:
@@ -461,12 +537,30 @@ async def generate_image(
                 )
         except ValueError:
             pass
+        detail_text = f"API 返回错误 ({response.status_code}): {error_detail}"
+        if response.status_code == 429:
+            if is_insufficient_quota_response(response):
+                return JSONResponse(
+                    status_code=429,
+                    content={"code": "INSUFFICIENT_QUOTA", "detail": detail_text},
+                )
+            retry_after = upstream_gate.retry_after_seconds_for(response)
+            rate_limit_headers = (
+                {"Retry-After": str(retry_after)} if retry_after is not None else None
+            )
+            return JSONResponse(
+                status_code=429,
+                content={"code": "UPSTREAM_RATE_LIMITED", "detail": detail_text},
+                headers=rate_limit_headers,
+            )
+        error_headers: dict[str, str] | None = None
         raise HTTPException(
             status_code=response.status_code,
-            detail=f"API 返回错误 ({response.status_code}): {error_detail}",
+            detail=detail_text,
+            headers=error_headers,
         )
 
-    payload = response.json()
+    payload = parsed_payload if parsed_payload is not None else response.json()
     data_list = payload.get("data") or []
     if not data_list or not data_list[0].get("b64_json"):
         raise HTTPException(status_code=502, detail="API 未返回图片数据")
@@ -476,7 +570,6 @@ async def generate_image(
         raw_generated, export_size=export_size, export_format=export_format
     )
 
-    item_id = uuid.uuid4().hex[:12]
     orig_stem = Path(file.filename or "product").stem[:40]
     safe_stem = (
         "".join(
@@ -491,9 +584,11 @@ async def generate_image(
     saved_path.write_bytes(final_bytes)
 
     elapsed = round(time.time() - started_at, 2)
-    usage = payload.get("usage") or {}
-    cost_usd, cost_source = calculate_generation_cost(model, usage)
-    created_at = int(time.time())
+    usage = charged_usage if charged_cost is not None else (payload.get("usage") or {})
+    if charged_cost is not None:
+        cost_usd, cost_source = charged_cost
+    else:
+        cost_usd, cost_source = calculate_generation_cost(model, usage)
     key_fingerprint = compute_key_fingerprint(api_key)
 
     meta = {
@@ -519,14 +614,15 @@ async def generate_image(
         json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    updated_balance = ledger.record_charge(
-        api_key,
-        item_id=item_id,
-        model=model,
-        cost_usd=cost_usd,
-        cost_source=cost_source,
-        created_at=created_at,
-    )
+    if updated_balance is None:
+        updated_balance = ledger.record_charge(
+            api_key,
+            item_id=item_id,
+            model=model,
+            cost_usd=cost_usd,
+            cost_source=cost_source,
+            created_at=created_at,
+        )
     return JSONResponse({**meta, "balance": updated_balance})
 
 
@@ -614,6 +710,7 @@ def create_app(
     output_dir: Path | None = None,
     ledger: BalanceLedger | None = None,
     settings_store: SettingsStore | None = None,
+    upstream_gate: UpstreamGate | None = None,
     load_env: bool = True,
 ) -> FastAPI:
     if load_env:
@@ -628,11 +725,17 @@ def create_app(
         if settings_store is not None
         else SettingsStore(resolved_output_dir)
     )
+    resolved_upstream_gate = (
+        upstream_gate
+        if upstream_gate is not None
+        else UpstreamGate(load_upstream_gate_config_from_env())
+    )
 
     app = FastAPI(title="速卖通白底主图批量工作室")
     app.state.output_dir = resolved_output_dir
     app.state.balance_ledger = resolved_ledger
     app.state.settings_store = resolved_settings_store
+    app.state.upstream_gate = resolved_upstream_gate
     app.middleware("http")(basic_auth_middleware)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(router)

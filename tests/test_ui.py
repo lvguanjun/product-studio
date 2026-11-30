@@ -288,6 +288,33 @@ def test_batch_cost_estimation_and_friendly_errors_without_preprocess_tags() -> 
     assert "429" in friendly
     assert "并发" in friendly
 
+    friendly_with_wait = _run_node_eval(
+        'ui.formatFriendlyError("API 返回错误 (429): rate limit", 429, { retryAfterSeconds: 12 })'
+    )
+    assert "429" in friendly_with_wait
+    assert "12 秒" in friendly_with_wait
+    # Re-formatting an already formatted 429 message must preserve the wait hint
+    assert (
+        _run_node_eval(f"ui.formatFriendlyError({json.dumps(friendly_with_wait)})")
+        == friendly_with_wait
+    )
+
+    friendly_quota = _run_node_eval(
+        'ui.formatFriendlyError("API 返回错误 (429): Billing limit reached", 429, { errorCode: "INSUFFICIENT_QUOTA" })'
+    )
+    assert "额度" in friendly_quota or "余额" in friendly_quota
+    assert "并发" not in friendly_quota
+    assert (
+        _run_node_eval(f"ui.formatFriendlyError({json.dumps(friendly_quota)})")
+        == friendly_quota
+    )
+
+    friendly_queue_timeout = _run_node_eval(
+        'ui.formatFriendlyError("上游排队或限流冷却等待超时，请约 15 秒后重试", 429, { errorCode: "UPSTREAM_QUEUE_TIMEOUT", retryAfterSeconds: 15 })'
+    )
+    assert "排队" in friendly_queue_timeout
+    assert "15 秒" in friendly_queue_timeout
+
 
 @pytest.mark.node
 def test_derive_export_filename_and_plan_batch_export_names() -> None:

@@ -101,6 +101,11 @@ docker build -t product-studio .
 | `BILLING_TIMEZONE` | 否 | `UTC` | 月度预算重置使用的 IANA 时区名称 |
 | `BALANCE_USED_OFFSET_USD` | 否 | `0` | 手动补录当前账单月的外部消费金额（美元） |
 | `BALANCE_USED_OFFSET_MONTH` | 否 | 空（所有月份生效） | 限定 `BALANCE_USED_OFFSET_USD` 生效的月份，格式 `YYYY-MM` |
+| `UPSTREAM_MAX_CONCURRENCY` | 否 | `4` | 服务端进程内全局最大并发上游生图请求数（跨多浏览器生效） |
+| `UPSTREAM_IPM_LIMIT` | 否 | `15` | 服务端 60 秒滑动窗口每分钟最大发车张数（`0` 表示关闭节流） |
+| `UPSTREAM_MAX_RETRIES` | 否 | `3` | 遇到可重试上游 `429` / `503` 时的最大自动重试次数 |
+| `UPSTREAM_MAX_BACKOFF_SECONDS` | 否 | `30` | 上游未返回显式等待头时，单次指数退避上限（秒） |
+| `UPSTREAM_QUEUE_TIMEOUT_SECONDS` | 否 | `90` | 单请求在服务端排队与冷却累计等待上限（秒，不含上游生图耗时） |
 
 > 说明：预算与余额基于模型单价和接口返回的 `usage` 字段在本地估算，未返回 `usage` 时按单张 `$0.04` 兜底估算，实际账单以上游控制台为准。
 

@@ -1186,7 +1186,13 @@ async function processOneItem(item) {
       if (response.status === 402 && isBatchRunning) {
         stopRequested = true;
       }
-      throw new Error(UI.formatFriendlyError(data.detail || `请求失败 (${response.status})`, response.status));
+      const retryAfterHeader = response.headers ? response.headers.get("Retry-After") : null;
+      item.status = "error";
+      item.error = UI.formatFriendlyError(data.detail || `请求失败 (${response.status})`, response.status, {
+        retryAfterSeconds: retryAfterHeader,
+        errorCode: data.code,
+      });
+      return;
     }
     item.status = "done";
     item.result = data;
@@ -1195,9 +1201,9 @@ async function processOneItem(item) {
     item.error = UI.formatFriendlyError(err.message || "未知错误");
   } finally {
     item.startedAt = null;
+    patchCardElement(item);
+    syncToolbarUI();
   }
-  patchCardElement(item);
-  syncToolbarUI();
 }
 
 async function runSingleItem(uid) {
