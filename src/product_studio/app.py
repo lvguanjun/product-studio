@@ -145,34 +145,24 @@ PRESETS = [
 class ModelInfo(TypedDict):
     id: ModelId
     label: str
-    supports_fidelity: bool
 
 
 MODELS: list[ModelInfo] = [
     {
         "id": "gpt-image-2.5-sunburst",
         "label": "gpt-image-2.5-sunburst（默认推荐）",
-        "supports_fidelity": False,
     },
     {
         "id": "gpt-image-2.5-flare",
-        "label": "gpt-image-2.5-flare",
-        "supports_fidelity": False,
+        "label": "gpt-image-2.5-flare（快速）",
     },
     {
-        "id": "gpt-image-2",
-        "label": "gpt-image-2",
-        "supports_fidelity": False,
+        "id": "gpt-image-2.6-sunburst",
+        "label": "gpt-image-2.6-sunburst（精细编辑）",
     },
     {
-        "id": "gpt-image-1.5",
-        "label": "gpt-image-1.5",
-        "supports_fidelity": True,
-    },
-    {
-        "id": "gpt-image-1-mini",
-        "label": "gpt-image-1-mini（低成本）",
-        "supports_fidelity": False,
+        "id": "gpt-image-2.6-flare",
+        "label": "gpt-image-2.6-flare（快速迭代）",
     },
 ]
 
@@ -396,7 +386,7 @@ async def generate_image(
     prompt: Annotated[str, Form()],
     output_dir: Annotated[Path, Depends(get_output_dir)],
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
-    model: Annotated[str, Form()] = "gpt-image-2.5-sunburst",
+    model: Annotated[ModelId, Form()] = "gpt-image-2.5-sunburst",
     quality: Annotated[str, Form()] = "medium",
     size: Annotated[str, Form()] = "1024x1024",
     export_size: Annotated[str, Form()] = "1000x1000",
@@ -436,8 +426,6 @@ async def generate_image(
         "quality": quality,
         "output_format": "png",
     }
-    if model == "gpt-image-1.5":
-        form_data["input_fidelity"] = "high"
 
     headers = {
         "Authorization": f"Bearer {api_key}",

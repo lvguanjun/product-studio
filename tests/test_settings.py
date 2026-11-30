@@ -29,6 +29,12 @@ def test_config_exposes_factory_and_global_defaults_without_persisted_file(
     assert data["factory_defaults"] == expected_factory
     assert data["global_defaults"] == expected_factory
     assert not (tmp_path / ".settings").exists()
+    assert data["models"] == [
+        {"id": "gpt-image-2.5-sunburst", "label": "gpt-image-2.5-sunburst（默认推荐）"},
+        {"id": "gpt-image-2.5-flare", "label": "gpt-image-2.5-flare（快速）"},
+        {"id": "gpt-image-2.6-sunburst", "label": "gpt-image-2.6-sunburst（精细编辑）"},
+        {"id": "gpt-image-2.6-flare", "label": "gpt-image-2.6-flare（快速迭代）"},
+    ]
 
 
 def test_put_settings_persists_global_defaults_across_app_instances(
@@ -37,7 +43,7 @@ def test_put_settings_persists_global_defaults_across_app_instances(
 ) -> None:
     client_a = TestClient(create_app(output_dir=tmp_path, load_env=False))
     updated = {
-        "model": "gpt-image-1.5",
+        "model": "gpt-image-2.6-sunburst",
         "quality": "high",
         "concurrency": 4,
         "export_size": "800x800",
@@ -68,7 +74,7 @@ def test_put_settings_rejects_invalid_or_partial_values_and_preserves_existing(
 ) -> None:
     client = make_client(None)
     existing = {
-        "model": "gpt-image-1.5",
+        "model": "gpt-image-2.6-flare",
         "quality": "high",
         "concurrency": 3,
         "export_size": "800x800",
@@ -77,44 +83,24 @@ def test_put_settings_rejects_invalid_or_partial_values_and_preserves_existing(
     setup_resp = client.put("/api/settings", headers=api_env, json=existing)
     assert setup_resp.status_code == 200
 
+    valid_base = {
+        "model": "gpt-image-2.5-sunburst",
+        "quality": "medium",
+        "concurrency": 2,
+        "export_size": "1000x1000",
+        "export_format": "png",
+    }
     bad_payloads = [
         {},
         {"quality": "low"},
-        {
-            "model": "unknown-model",
-            "quality": "medium",
-            "concurrency": 2,
-            "export_size": "1000x1000",
-            "export_format": "png",
-        },
-        {
-            "model": "gpt-image-2.5-sunburst",
-            "quality": "ultra",
-            "concurrency": 2,
-            "export_size": "1000x1000",
-            "export_format": "png",
-        },
-        {
-            "model": "gpt-image-2.5-sunburst",
-            "quality": "medium",
-            "concurrency": 8,
-            "export_size": "1000x1000",
-            "export_format": "png",
-        },
-        {
-            "model": "gpt-image-2.5-sunburst",
-            "quality": "medium",
-            "concurrency": 2,
-            "export_size": "500x500",
-            "export_format": "png",
-        },
-        {
-            "model": "gpt-image-2.5-sunburst",
-            "quality": "medium",
-            "concurrency": 2,
-            "export_size": "1000x1000",
-            "export_format": "bmp",
-        },
+        {**valid_base, "model": "unknown-model"},
+        {**valid_base, "model": "gpt-image-2"},
+        {**valid_base, "model": "gpt-image-1.5"},
+        {**valid_base, "model": "gpt-image-1-mini"},
+        {**valid_base, "quality": "ultra"},
+        {**valid_base, "concurrency": 8},
+        {**valid_base, "export_size": "500x500"},
+        {**valid_base, "export_format": "bmp"},
     ]
     for payload in bad_payloads:
         resp = client.put("/api/settings", headers=api_env, json=payload)
@@ -157,14 +143,14 @@ def test_corrupt_or_partial_persisted_settings_falls_back_to_factory_defaults(
     assert resp.json()["global_defaults"] == resp.json()["factory_defaults"]
 
     settings_file.write_text(
-        '{"model": "gpt-image-1.5", "quality": "invalid", "concurrency": 3}',
+        '{"model": "gpt-image-1.5", "quality": "high", "concurrency": 3}',
         encoding="utf-8",
     )
     resp2 = client.get("/api/config", headers=api_env)
     assert resp2.status_code == 200
     assert resp2.json()["global_defaults"] == {
-        "model": "gpt-image-1.5",
-        "quality": "medium",
+        "model": "gpt-image-2.5-sunburst",
+        "quality": "high",
         "concurrency": 3,
         "export_size": "1000x1000",
         "export_format": "png",

@@ -215,3 +215,68 @@ def test_gateway_url_defaults_to_openai_and_supports_override_and_cf_aig_token(
         mock_post.await_args.kwargs["headers"]["cf-aig-authorization"]
         == "Bearer cf-secret-token"
     )
+
+
+@pytest.mark.parametrize(
+    "unsupported_model",
+    ["gpt-image-2", "gpt-image-1.5", "gpt-image-1-mini", "unknown-model"],
+)
+def test_generate_rejects_unsupported_models_without_calling_upstream(
+    unsupported_model: str,
+    api_env: dict[str, str],
+    make_client: Callable[[BalanceConfig | None], TestClient],
+) -> None:
+    client = make_client(None)
+    with patch(
+        "product_studio.app.httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+    ) as mock_post:
+        resp = client.post(
+            "/api/generate",
+            headers=api_env,
+            files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
+            data={"prompt": "white background", "model": unsupported_model},
+        )
+
+    assert resp.status_code == 422
+    mock_post.assert_not_awaited()
+
+
+def test_generate_accepts_gpt_image_2_6_and_omits_legacy_input_fidelity(
+    api_env: dict[str, str],
+    make_client: Callable[[BalanceConfig | None], TestClient],
+) -> None:
+    client = make_client(None)
+    fake_png_b64 = base64.b64encode(_make_png_bytes((255, 255, 255))).decode("ascii")
+    fake_resp = _FakeUpstreamResponse(
+        {
+            "data": [{"b64_json": fake_png_b64}],
+            "usage": {
+                "input_tokens": 1000,
+                "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
+                "output_tokens": 1449,
+                "output_tokens_details": {"image_tokens": 1449, "text_tokens": 0},
+            },
+        }
+    )
+
+    with patch(
+        "product_studio.app.httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+        return_value=fake_resp,
+    ) as mock_post:
+        resp = client.post(
+            "/api/generate",
+            headers=api_env,
+            files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
+            data={"prompt": "white background", "model": "gpt-image-2.6-sunburst"},
+        )
+
+    assert resp.status_code == 200
+    assert mock_post.await_args is not None
+    sent_form = mock_post.await_args.kwargs["data"]
+    assert sent_form["model"] == "gpt-image-2.6-sunburst"
+    assert "input_fidelity" not in sent_form
+    payload = resp.json()
+    assert payload["cost_source"] == "usage"
+    assert payload["cost_usd"] == pytest.approx(0.05087, abs=1e-6)

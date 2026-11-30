@@ -30,20 +30,17 @@ def test_sunburst_uses_token_details_pricing() -> None:
     assert cost_usd == pytest.approx(0.021289, abs=1e-6)
 
 
-def test_gpt_image_1_5_and_mini_pricing() -> None:
+def test_gpt_image_2_6_series_pricing() -> None:
     usage = {
         "input_tokens": 1000,
         "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
-        "output_tokens": 500,
-        "output_tokens_details": {"image_tokens": 500, "text_tokens": 0},
+        "output_tokens": 600,
+        "output_tokens_details": {"image_tokens": 500, "text_tokens": 100},
     }
-    cost_15, src_15 = calculate_generation_cost("gpt-image-1.5", usage)
-    assert src_15 == "usage"
-    assert cost_15 == pytest.approx(0.0234, abs=1e-6)
-
-    cost_mini, src_mini = calculate_generation_cost("gpt-image-1-mini", usage)
-    assert src_mini == "usage"
-    assert cost_mini == pytest.approx(0.0064, abs=1e-6)
+    for model_id in ("gpt-image-2.6-sunburst", "gpt-image-2.6-flare"):
+        cost_usd, source = calculate_generation_cost(model_id, usage)
+        assert source == "usage"
+        assert cost_usd == pytest.approx(0.0224, abs=1e-6)
 
 
 def test_missing_usage_or_unknown_model_falls_back_to_0_04() -> None:
@@ -51,17 +48,22 @@ def test_missing_usage_or_unknown_model_falls_back_to_0_04() -> None:
     assert src_empty == "fallback"
     assert cost_empty == pytest.approx(0.04, abs=1e-6)
 
-    cost_unknown, src_unknown = calculate_generation_cost(
+    for retired_or_unknown in (
         "gpt-image-future-9",
-        {"input_tokens": 1000, "output_tokens": 500},
-    )
-    assert src_unknown == "fallback"
-    assert cost_unknown == pytest.approx(0.04, abs=1e-6)
+        "gpt-image-2",
+        "gpt-image-1.5",
+        "gpt-image-1-mini",
+    ):
+        cost_unknown, src_unknown = calculate_generation_cost(
+            retired_or_unknown,
+            {"input_tokens": 1000, "output_tokens": 500},
+        )
+        assert src_unknown == "fallback"
+        assert cost_unknown == pytest.approx(0.04, abs=1e-6)
 
 
 def test_every_configured_app_model_has_explicit_pricing() -> None:
-    for model_info in MODELS:
-        assert model_info["id"] in MODEL_PRICING
+    assert set(MODEL_PRICING.keys()) == {model_info["id"] for model_info in MODELS}
 
 
 def test_status_transitions_ok_warn_disabled_and_persists_charges(

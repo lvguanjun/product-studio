@@ -247,8 +247,38 @@ def test_batch_cost_estimation_and_friendly_errors_without_preprocess_tags() -> 
         'ui.estimateBatchCostUsd(5, "gpt-image-2.5-sunburst", "medium")'
     )
     assert est == pytest.approx(0.2, abs=1e-3)
-    mini_est = _run_node_eval('ui.estimateBatchCostUsd(4, "gpt-image-1-mini", "low")')
-    assert mini_est == pytest.approx(0.024, abs=1e-3)
+    est_26_low = _run_node_eval(
+        'ui.estimateBatchCostUsd(4, "gpt-image-2.6-sunburst", "low")'
+    )
+    assert est_26_low == pytest.approx(0.14, abs=1e-3)
+    est_26_med = _run_node_eval(
+        'ui.estimateBatchCostUsd(5, "gpt-image-2.6-flare", "medium")'
+    )
+    assert est_26_med == pytest.approx(0.35, abs=1e-3)
+    est_26_high = _run_node_eval(
+        'ui.estimateBatchCostUsd(2, "gpt-image-2.6-sunburst", "high")'
+    )
+    assert est_26_high == pytest.approx(0.24, abs=1e-3)
+
+    retired_est = _run_node_eval('ui.estimateUnitCostUsd("gpt-image-1-mini", "low")')
+    assert retired_est == pytest.approx(0.015, abs=1e-3)
+
+    assert (
+        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.5-sunburst", "low")')
+        == "low（快速省钱 · 约 $0.015/张）"
+    )
+    assert (
+        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.6-sunburst", "low")')
+        == "low（快速省钱 · 约 $0.035/张）"
+    )
+    assert (
+        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.6-flare", "medium")')
+        == "medium（主力推荐 · 约 $0.07/张）"
+    )
+    assert (
+        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.6-flare", "high")')
+        == "high（最高细节 · 约 $0.12/张）"
+    )
 
     assert _run_node_eval("typeof ui.formatPreprocessTags") == "undefined"
 

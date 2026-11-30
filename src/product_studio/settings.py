@@ -11,9 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 ModelId = Literal[
     "gpt-image-2.5-sunburst",
     "gpt-image-2.5-flare",
-    "gpt-image-2",
-    "gpt-image-1.5",
-    "gpt-image-1-mini",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
 ]
 QualityLevel = Literal["low", "medium", "high"]
 ExportSize = Literal["1000x1000", "800x800", "native"]

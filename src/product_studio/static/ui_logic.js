@@ -210,12 +210,20 @@
     return parts.join(" · ");
   }
 
+  const GPT_IMAGE_2_5_ESTIMATE_USD = { low: 0.015, medium: 0.04, high: 0.12 };
+  const GPT_IMAGE_2_6_ESTIMATE_USD = { low: 0.035, medium: 0.07, high: 0.12 };
+
   const MODEL_UNIT_ESTIMATE_USD = {
-    "gpt-image-2.5-sunburst": { low: 0.015, medium: 0.04, high: 0.12 },
-    "gpt-image-2.5-flare": { low: 0.015, medium: 0.04, high: 0.12 },
-    "gpt-image-2": { low: 0.015, medium: 0.04, high: 0.12 },
-    "gpt-image-1.5": { low: 0.018, medium: 0.045, high: 0.13 },
-    "gpt-image-1-mini": { low: 0.006, medium: 0.015, high: 0.045 },
+    "gpt-image-2.5-sunburst": GPT_IMAGE_2_5_ESTIMATE_USD,
+    "gpt-image-2.5-flare": GPT_IMAGE_2_5_ESTIMATE_USD,
+    "gpt-image-2.6-sunburst": GPT_IMAGE_2_6_ESTIMATE_USD,
+    "gpt-image-2.6-flare": GPT_IMAGE_2_6_ESTIMATE_USD,
+  };
+
+  const QUALITY_OPTION_DESCRIPTIONS = {
+    low: "快速省钱",
+    medium: "主力推荐",
+    high: "最高细节",
   };
 
   function estimateUnitCostUsd(model, quality) {
@@ -228,6 +236,14 @@
   function estimateBatchCostUsd(count, model, quality) {
     const safeCount = Math.max(0, Number(count) || 0);
     return Number((safeCount * estimateUnitCostUsd(model, quality)).toFixed(3));
+  }
+
+  function formatQualityOptionLabel(model, quality) {
+    const normalizedQuality = QUALITY_OPTION_DESCRIPTIONS[quality] ? quality : "medium";
+    const description = QUALITY_OPTION_DESCRIPTIONS[normalizedQuality];
+    const unitUsd = estimateUnitCostUsd(model, normalizedQuality);
+    const priceText = `$${Number(unitUsd.toFixed(3))}`;
+    return `${normalizedQuality}（${description} · 约 ${priceText}/张）`;
   }
 
   function formatFriendlyError(rawMessage, statusCode) {
@@ -426,6 +442,7 @@
     formatResultSummary,
     estimateUnitCostUsd,
     estimateBatchCostUsd,
+    formatQualityOptionLabel,
     formatFriendlyError,
     deriveExportFilename,
     planBatchExportNames,

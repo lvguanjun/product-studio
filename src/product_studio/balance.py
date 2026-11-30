@@ -48,12 +48,13 @@ class BillingPeriod:
     next_reset_iso: str
 
 
+_GPT_IMAGE_ACTIVE_PRICING = ModelTokenPricing(5.0, 8.0, 0.0, 30.0)
+
 MODEL_PRICING: dict[str, ModelTokenPricing] = {
-    "gpt-image-2.5-sunburst": ModelTokenPricing(5.0, 8.0, 10.0, 30.0),
-    "gpt-image-2.5-flare": ModelTokenPricing(5.0, 8.0, 10.0, 30.0),
-    "gpt-image-2": ModelTokenPricing(5.0, 8.0, 10.0, 30.0),
-    "gpt-image-1.5": ModelTokenPricing(5.0, 8.0, 10.0, 32.0),
-    "gpt-image-1-mini": ModelTokenPricing(2.0, 2.5, 2.0, 8.0),
+    "gpt-image-2.5-sunburst": _GPT_IMAGE_ACTIVE_PRICING,
+    "gpt-image-2.5-flare": _GPT_IMAGE_ACTIVE_PRICING,
+    "gpt-image-2.6-sunburst": _GPT_IMAGE_ACTIVE_PRICING,
+    "gpt-image-2.6-flare": _GPT_IMAGE_ACTIVE_PRICING,
 }
 
 

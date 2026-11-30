@@ -24,11 +24,12 @@ def _find_chrome_binary() -> str | None:
     return None
 
 
-def _run_chrome_mobile_probe(
+def _run_chrome_probe(
     chrome_bin: str,
     static_dir: Path,
     mock_config: dict[str, Any],
     user_data_dir: Path,
+    probe_body_js: str,
 ) -> dict[str, Any]:
     script = r"""
 const { spawn } = require("child_process");
@@ -39,6 +40,7 @@ const chromeBin = process.argv[1];
 const staticDir = process.argv[2];
 const mockConfigJson = process.argv[3];
 const userDataDir = process.argv[4];
+const probeBodyJs = process.argv[5];
 
 function buildDocumentHtml() {
   const rawHtml = fs.readFileSync(path.join(staticDir, "index.html"), "utf-8");
@@ -67,14 +69,14 @@ function buildDocumentHtml() {
   `;
   return rawHtml
     .replaceAll("/static/favicon.svg", faviconDataUrl)
-    .replace('<link rel="stylesheet" href="/static/studio.css" />', `<style>${css}</style>`)
+    .replace('<link rel="stylesheet" href="/static/studio.css" />', () => `<style>${css}</style>`)
     .replace(
       '<script src="/static/ui_logic.js"></script>',
-      `<script>${fetchStub}</script><script>${uiLogicJs}</script>`
+      () => `<script>${fetchStub}</script><script>${uiLogicJs}</script>`
     )
     .replace(
       '<script src="/static/studio.js"></script>',
-      `<script>${studioJs}</script>`
+      () => `<script>${studioJs}</script>`
     );
 }
 
@@ -206,68 +208,7 @@ async function main() {
           while (document.querySelectorAll('#presetGrid .preset-card').length === 0 && Date.now() < deadline) {
             await new Promise((r) => setTimeout(r, 40));
           }
-          const gridRect = document.getElementById('presetGrid').getBoundingClientRect();
-          const descRect = document.getElementById('activePresetDesc').getBoundingClientRect();
-          const dropRect = document.getElementById('dropzone').getBoundingClientRect();
-          const headerRect = document.getElementById('studioHeader').getBoundingClientRect();
-
-          const initial = {
-            scrollWidth: document.documentElement.scrollWidth,
-            clientWidth: document.documentElement.clientWidth,
-            headerHeight: headerRect.height,
-            promptHiddenInitially: document.getElementById('promptEditorBody').hidden,
-            descBelowRail: descRect.top >= gridRect.bottom - 1,
-            dropzoneAboveFold: dropRect.top < window.innerHeight,
-            dockHiddenWhenEmpty: document.getElementById('mobileActionDock').hidden,
-          };
-
-          // Add a dummy image file to activate the mobile dock
-          const file = new File([new Uint8Array([137, 80, 78, 71])], 'sample.png', { type: 'image/png' });
-          addFiles([file]);
-          await new Promise((r) => setTimeout(r, 40));
-          const dockVisibleWithBatch = !document.getElementById('mobileActionDock').hidden;
-
-          // Open balance bottom sheet and verify it sits above the dock and locks scroll
-          toggleBalancePopover(true);
-          await new Promise((r) => setTimeout(r, 50));
-          const sheet = document.getElementById('balancePopover');
-          const sheetRect = sheet.getBoundingClientRect();
-          const hitX = Math.floor(sheetRect.left + sheetRect.width / 2);
-          const hitY = Math.floor(Math.min(window.innerHeight - 10, sheetRect.bottom - 12));
-          const hitEl = document.elementFromPoint(hitX, hitY);
-          const balanceSheetOnTop = Boolean(hitEl && sheet.contains(hitEl));
-          const balanceOverlayLocked = document.body.classList.contains('overlay-open');
-          toggleBalancePopover(false);
-          await new Promise((r) => setTimeout(r, 30));
-          const overlayUnlockedAfterClose = !document.body.classList.contains('overlay-open');
-
-          // Check computed font sizes >= 16px across mobile form controls
-          setPromptEditorOpen(true);
-          const fontSizes = {
-            promptTextarea: parseFloat(getComputedStyle(document.getElementById('promptInput')).fontSize),
-            modelSelect: parseFloat(getComputedStyle(document.getElementById('modelSelect')).fontSize),
-            dialogInput: parseFloat(getComputedStyle(document.getElementById('appDialogInput')).fontSize),
-            compareSlider: parseFloat(getComputedStyle(document.getElementById('compareSlider')).fontSize),
-          };
-
-          // Empty prompt auto-expands and focuses textarea when starting batch
-          setPromptEditorOpen(false);
-          document.getElementById('promptInput').value = '   ';
-          await startOrStopBatch();
-          await new Promise((r) => setTimeout(r, 60));
-          const autoExpandedOnEmpty = !document.getElementById('promptEditorBody').hidden;
-          const focusedOnEmpty = document.activeElement === document.getElementById('promptInput');
-
-          return {
-            initial,
-            dockVisibleWithBatch,
-            balanceSheetOnTop,
-            balanceOverlayLocked,
-            overlayUnlockedAfterClose,
-            fontSizes,
-            autoExpandedOnEmpty,
-            focusedOnEmpty,
-          };
+          ${probeBodyJs}
         })()`,
       });
 
@@ -298,6 +239,7 @@ main().catch((err) => {
             str(static_dir),
             json.dumps(mock_config),
             str(user_data_dir),
+            probe_body_js,
         ],
         capture_output=True,
         text=True,
@@ -311,21 +253,14 @@ main().catch((err) => {
     return json.loads(completed.stdout)
 
 
-@pytest.mark.browser
-@pytest.mark.node
-def test_mobile_viewport_layout_stacking_and_ergonomics(
-    tmp_path: Path,
-) -> None:
-    chrome_bin = _find_chrome_binary()
-    if chrome_bin is None or shutil.which("node") is None:
-        pytest.skip("Headless Chrome or Node.js not available in this environment")
-
-    mock_config = {
+def _make_mock_config(global_defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    defaults = FACTORY_DEFAULTS.model_dump()
+    return {
         "api_configured": True,
         "presets": PRESETS,
         "models": MODELS,
-        "factory_defaults": FACTORY_DEFAULTS.model_dump(),
-        "global_defaults": FACTORY_DEFAULTS.model_dump(),
+        "factory_defaults": defaults,
+        "global_defaults": global_defaults if global_defaults is not None else defaults,
         "balance": {
             "configured": True,
             "status": "ok",
@@ -342,11 +277,83 @@ def test_mobile_viewport_layout_stacking_and_ergonomics(
             "next_reset_at": "2026-12-01T00:00:00Z",
         },
     }
-    result = _run_chrome_mobile_probe(
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_mobile_viewport_layout_stacking_and_ergonomics(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    probe_js = """
+      const gridRect = document.getElementById('presetGrid').getBoundingClientRect();
+      const descRect = document.getElementById('activePresetDesc').getBoundingClientRect();
+      const dropRect = document.getElementById('dropzone').getBoundingClientRect();
+      const headerRect = document.getElementById('studioHeader').getBoundingClientRect();
+
+      const initial = {
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        headerHeight: headerRect.height,
+        promptHiddenInitially: document.getElementById('promptEditorBody').hidden,
+        descBelowRail: descRect.top >= gridRect.bottom - 1,
+        dropzoneAboveFold: dropRect.top < window.innerHeight,
+        dockHiddenWhenEmpty: document.getElementById('mobileActionDock').hidden,
+      };
+
+      const file = new File([new Uint8Array([137, 80, 78, 71])], 'sample.png', { type: 'image/png' });
+      addFiles([file]);
+      await new Promise((r) => setTimeout(r, 40));
+      const dockVisibleWithBatch = !document.getElementById('mobileActionDock').hidden;
+
+      toggleBalancePopover(true);
+      await new Promise((r) => setTimeout(r, 50));
+      const sheet = document.getElementById('balancePopover');
+      const sheetRect = sheet.getBoundingClientRect();
+      const hitX = Math.floor(sheetRect.left + sheetRect.width / 2);
+      const hitY = Math.floor(Math.min(window.innerHeight - 10, sheetRect.bottom - 12));
+      const hitEl = document.elementFromPoint(hitX, hitY);
+      const balanceSheetOnTop = Boolean(hitEl && sheet.contains(hitEl));
+      const balanceOverlayLocked = document.body.classList.contains('overlay-open');
+      toggleBalancePopover(false);
+      await new Promise((r) => setTimeout(r, 30));
+      const overlayUnlockedAfterClose = !document.body.classList.contains('overlay-open');
+
+      setPromptEditorOpen(true);
+      const fontSizes = {
+        promptTextarea: parseFloat(getComputedStyle(document.getElementById('promptInput')).fontSize),
+        modelSelect: parseFloat(getComputedStyle(document.getElementById('modelSelect')).fontSize),
+        dialogInput: parseFloat(getComputedStyle(document.getElementById('appDialogInput')).fontSize),
+        compareSlider: parseFloat(getComputedStyle(document.getElementById('compareSlider')).fontSize),
+      };
+
+      setPromptEditorOpen(false);
+      document.getElementById('promptInput').value = '   ';
+      await startOrStopBatch();
+      await new Promise((r) => setTimeout(r, 60));
+      const autoExpandedOnEmpty = !document.getElementById('promptEditorBody').hidden;
+      const focusedOnEmpty = document.activeElement === document.getElementById('promptInput');
+
+      return {
+        initial,
+        dockVisibleWithBatch,
+        balanceSheetOnTop,
+        balanceOverlayLocked,
+        overlayUnlockedAfterClose,
+        fontSizes,
+        autoExpandedOnEmpty,
+        focusedOnEmpty,
+      };
+    """
+    result = _run_chrome_probe(
         chrome_bin,
         STATIC_DIR,
-        mock_config,
+        _make_mock_config(),
         tmp_path / "chrome-profile",
+        probe_js,
     )
 
     initial = result["initial"]
@@ -367,3 +374,63 @@ def test_mobile_viewport_layout_stacking_and_ergonomics(
 
     assert result["autoExpandedOnEmpty"] is True
     assert result["focusedOnEmpty"] is True
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_quality_option_labels_sync_across_model_lifecycle(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    saved_global_defaults = {
+        **FACTORY_DEFAULTS.model_dump(),
+        "model": "gpt-image-2.6-sunburst",
+    }
+    probe_js = """
+      const readQualityLabels = () =>
+        Array.from(document.getElementById('qualitySelect').options).map((o) => o.textContent);
+      const labelsOnInit = readQualityLabels();
+
+      const modelSelectEl = document.getElementById('modelSelect');
+      modelSelectEl.value = 'gpt-image-2.5-flare';
+      modelSelectEl.dispatchEvent(new Event('change'));
+      const labelsAfterChange = readQualityLabels();
+
+      revertToGlobalDefaults();
+      const labelsAfterRevert = readQualityLabels();
+
+      resetToFactoryDefaults();
+      const labelsAfterReset = readQualityLabels();
+
+      return {
+        labelsOnInit,
+        labelsAfterChange,
+        labelsAfterRevert,
+        labelsAfterReset,
+      };
+    """
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(saved_global_defaults),
+        tmp_path / "chrome-profile-quality",
+        probe_js,
+    )
+
+    expected_25 = [
+        "low（快速省钱 · 约 $0.015/张）",
+        "medium（主力推荐 · 约 $0.04/张）",
+        "high（最高细节 · 约 $0.12/张）",
+    ]
+    expected_26 = [
+        "low（快速省钱 · 约 $0.035/张）",
+        "medium（主力推荐 · 约 $0.07/张）",
+        "high（最高细节 · 约 $0.12/张）",
+    ]
+    assert result["labelsOnInit"] == expected_26
+    assert result["labelsAfterChange"] == expected_25
+    assert result["labelsAfterRevert"] == expected_26
+    assert result["labelsAfterReset"] == expected_25

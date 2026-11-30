@@ -690,9 +690,19 @@ function updateParamSummary() {
   summaryBtn.textContent = `${current.quality} · ${sizeLabel} ${String(current.exportFormat).toUpperCase()} · ${current.concurrency}路并发`;
 }
 
+function syncQualityOptionLabels(model) {
+  const qualitySelect = document.getElementById("qualitySelect");
+  if (!qualitySelect) return;
+  for (const option of qualitySelect.options) {
+    option.textContent = UI.formatQualityOptionLabel(model, option.value);
+  }
+}
+
 function syncAdvancedDrawerUI() {
+  const current = readAdvancedSettings();
+  syncQualityOptionLabels(current.model);
   const drawerState = UI.computeAdvancedDrawerState(
-    readAdvancedSettings(),
+    current,
     globalDefaults,
     factoryDefaults,
     { isSaving: isSavingGlobalDefaults, isConfigLoaded }
