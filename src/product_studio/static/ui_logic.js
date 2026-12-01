@@ -324,6 +324,35 @@
   }
 
   const INTERNAL_ID_PREFIX_RE = /^[0-9a-f]{12}_(.+)$/i;
+  const HEIF_EXT_RE = /\.(heic|heif)$/i;
+  const HEIF_MIME_TYPES = new Set([
+    "image/heic",
+    "image/heif",
+  ]);
+
+  function normalizeFileMeta(fileLike) {
+    if (!fileLike || typeof fileLike !== "object") return null;
+    return {
+      mime: String(fileLike.type || "").trim().toLowerCase(),
+      name: String(fileLike.name || "").trim(),
+    };
+  }
+
+  function needsServerPreview(fileLike) {
+    const meta = normalizeFileMeta(fileLike);
+    if (!meta) return false;
+    return HEIF_MIME_TYPES.has(meta.mime) || HEIF_EXT_RE.test(meta.name);
+  }
+
+  function isSupportedSourceImageFile(fileLike) {
+    const meta = normalizeFileMeta(fileLike);
+    if (!meta) return false;
+    return meta.mime.startsWith("image/") || HEIF_EXT_RE.test(meta.name);
+  }
+
+  function hasReadySourcePreview(item) {
+    return Boolean(item && item.previewStatus === "ready" && item.previewUrl);
+  }
 
   function basenameOf(rawName) {
     const text = String(rawName || "").trim();
@@ -502,5 +531,8 @@
     deriveExportFilename,
     planBatchExportNames,
     exportItemsToDirectory,
+    isSupportedSourceImageFile,
+    needsServerPreview,
+    hasReadySourcePreview,
   };
 });

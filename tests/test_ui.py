@@ -877,3 +877,61 @@ def test_static_javascript_files_have_valid_syntax() -> None:
             check=False,
         )
         assert completed.returncode == 0, f"{filename} syntax error: {completed.stderr}"
+
+
+@pytest.mark.node
+def test_source_image_file_validation_and_heic_preview_detection() -> None:
+    cases = [
+        ({"name": "photo.jpg", "type": "image/jpeg"}, True, False),
+        ({"name": "photo.png", "type": "image/png"}, True, False),
+        ({"name": "photo.webp", "type": "image/webp"}, True, False),
+        ({"name": "IMG_001.HEIC", "type": ""}, True, True),
+        ({"name": "IMG_002.heic", "type": "image/heic"}, True, True),
+        ({"name": "IMG_003.HEIF", "type": "image/heif"}, True, True),
+        ({"name": "IMG_004.heif", "type": "application/octet-stream"}, True, True),
+        ({"name": "IMG_005.bin", "type": "image/heic-sequence"}, True, False),
+        ({"name": "paste_blob", "type": "image/heic"}, True, True),
+        ({"name": "notes.pdf", "type": "application/pdf"}, False, False),
+        ({"name": "readme.txt", "type": ""}, False, False),
+        ({"name": "photo.heic.txt", "type": "text/plain"}, False, False),
+    ]
+    for file_meta, expected_supported, expected_server_preview in cases:
+        actual_supported = _run_node_eval(
+            f"ui.isSupportedSourceImageFile({json.dumps(file_meta)})"
+        )
+        actual_server_preview = _run_node_eval(
+            f"ui.needsServerPreview({json.dumps(file_meta)})"
+        )
+        assert actual_supported is expected_supported, file_meta
+        assert actual_server_preview is expected_server_preview, file_meta
+
+    assert (
+        _run_node_eval(
+            'ui.hasReadySourcePreview({ previewStatus: "ready", previewUrl: "blob:ok" })'
+        )
+        is True
+    )
+    assert (
+        _run_node_eval(
+            'ui.hasReadySourcePreview({ previewStatus: "loading", previewUrl: "blob:ok" })'
+        )
+        is False
+    )
+    assert (
+        _run_node_eval(
+            'ui.hasReadySourcePreview({ previewStatus: "ready", previewUrl: "" })'
+        )
+        is False
+    )
+
+
+def test_file_input_accept_and_copy_include_heic(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    html, parser = _parse_index_html(ui_client, auth_headers)
+    by_id = {elem_id: (tag, attrs) for elem_id, tag, attrs in parser.elements}
+    accept = by_id["fileInput"][1].get("accept") or ""
+    assert "image/*" in accept
+    assert ".heic" in accept
+    assert ".heif" in accept
+    assert "HEIC" in html

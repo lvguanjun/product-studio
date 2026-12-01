@@ -2,6 +2,7 @@ const CUSTOM_PRESETS_KEY = "product_studio_custom_presets_v1";
 const INSPECT_STORAGE_KEY = "product_studio_inspect_v1";
 const BLANK_IMG = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 const UI = window.ProductStudioUI;
+const PREVIEW_CONCURRENCY = 4;
 
 const BUTTON_VARIANT_CLASS = {
   primary: "btn btn-primary",
@@ -43,6 +44,8 @@ let balanceState = null;
 let pasteCounter = 0;
 let inspectBg = "white";
 let safeFrameOn = false;
+const pendingPreviewItems = [];
+let activePreviewRequests = 0;
 let activeCompareUid = null;
 let activeCompareMode = "queue";
 let activeDialogResolver = null;
@@ -844,21 +847,160 @@ async function initApp() {
   }
 }
 
+function abortSourcePreview(item) {
+  const queuedIdx = pendingPreviewItems.indexOf(item);
+  if (queuedIdx !== -1) {
+    pendingPreviewItems.splice(queuedIdx, 1);
+  }
+  if (item.previewAbortController) {
+    item.previewAbortController.abort();
+    item.previewAbortController = null;
+  }
+}
+
+function enqueueSourcePreview(item) {
+  if (!item || item.previewStatus !== "loading") return;
+  if (pendingPreviewItems.includes(item) || item.previewAbortController) return;
+  pendingPreviewItems.push(item);
+  pumpSourcePreviewQueue();
+}
+
+function pumpSourcePreviewQueue() {
+  while (activePreviewRequests < PREVIEW_CONCURRENCY && pendingPreviewItems.length > 0) {
+    const item = pendingPreviewItems.shift();
+    if (!item || item.previewStatus !== "loading") continue;
+    if (!queueItems.includes(item)) continue;
+    void fetchSourcePreview(item);
+  }
+}
+
+function verifyPreviewImageUrl(objectUrl, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(new DOMException("Aborted", "AbortError"));
+      return;
+    }
+    const probe = new Image();
+    const cleanup = () => {
+      probe.onload = null;
+      probe.onerror = null;
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      probe.src = "";
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    probe.onload = () => {
+      cleanup();
+      if (probe.naturalWidth > 0) {
+        resolve();
+      } else {
+        reject(new Error("Decoded preview has zero dimensions"));
+      }
+    };
+    probe.onerror = () => {
+      cleanup();
+      reject(new Error("Browser failed to decode preview image"));
+    };
+    probe.src = objectUrl;
+  });
+}
+
+async function fetchSourcePreview(item) {
+  const controller = new AbortController();
+  item.previewAbortController = controller;
+  activePreviewRequests += 1;
+  let candidateUrl = "";
+  try {
+    const formData = new FormData();
+    formData.append("file", item.file, item.name || "image.heic");
+    const response = await fetch("/api/preview", {
+      method: "POST",
+      body: formData,
+      signal: controller.signal,
+    });
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+    const blob = await response.blob();
+    if (controller.signal.aborted || !queueItems.includes(item)) {
+      return;
+    }
+    candidateUrl = URL.createObjectURL(blob);
+    await verifyPreviewImageUrl(candidateUrl, controller.signal);
+    if (controller.signal.aborted || !queueItems.includes(item)) {
+      URL.revokeObjectURL(candidateUrl);
+      candidateUrl = "";
+      return;
+    }
+    if (item.previewUrl) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+    item.previewUrl = candidateUrl;
+    candidateUrl = "";
+    item.previewStatus = "ready";
+    patchCardElement(item);
+    if (
+      activeCompareMode === "queue" &&
+      activeCompareUid === item.uid &&
+      document.getElementById("compareModal").classList.contains("open") &&
+      item.result
+    ) {
+      renderCompareModalForQueue(item);
+    }
+  } catch (err) {
+    if (candidateUrl) {
+      URL.revokeObjectURL(candidateUrl);
+      candidateUrl = "";
+    }
+    if (controller.signal.aborted || (err && err.name === "AbortError")) {
+      return;
+    }
+    if (!queueItems.includes(item)) {
+      return;
+    }
+    item.previewStatus = "error";
+    patchCardElement(item);
+  } finally {
+    if (item.previewAbortController === controller) {
+      item.previewAbortController = null;
+    }
+    activePreviewRequests = Math.max(0, activePreviewRequests - 1);
+    pumpSourcePreviewQueue();
+  }
+}
+
+function handleSourcePreviewImageError(uid) {
+  const item = queueItems.find((entry) => entry.uid === uid);
+  if (!item || item.previewStatus === "error") return;
+  if (item.previewUrl) {
+    URL.revokeObjectURL(item.previewUrl);
+    item.previewUrl = "";
+  }
+  item.previewStatus = "error";
+  patchCardElement(item);
+}
+
 function addFiles(fileList) {
-  const validFiles = Array.from(fileList).filter((file) => file.type.startsWith("image/"));
+  const validFiles = Array.from(fileList).filter((file) => UI.isSupportedSourceImageFile(file));
   if (!validFiles.length) {
-    showToast("请选择有效的图片文件（JPG / PNG / WEBP）");
+    showToast("请选择有效的图片文件（JPG / PNG / WEBP / HEIC）");
     return;
   }
   const grid = document.getElementById("cardGrid");
   for (const file of validFiles) {
-    const previewUrl = URL.createObjectURL(file);
+    const requiresServerPreview = UI.needsServerPreview(file);
+    const previewUrl = requiresServerPreview ? "" : URL.createObjectURL(file);
     const name = file.name || `粘贴图片_${++pasteCounter}.png`;
     const item = {
       uid: "item_" + Math.random().toString(36).slice(2, 10),
       file,
       name,
       previewUrl,
+      previewStatus: requiresServerPreview ? "loading" : "ready",
+      previewAbortController: null,
       status: "pending",
       startedAt: null,
       result: null,
@@ -866,6 +1008,9 @@ function addFiles(fileList) {
     };
     queueItems.push(item);
     grid.appendChild(createCardElement(item));
+    if (requiresServerPreview) {
+      enqueueSourcePreview(item);
+    }
   }
   syncToolbarUI();
   showToast(`已加入 ${validFiles.length} 张图片`);
@@ -884,6 +1029,16 @@ function getStatusBadgeInfo(item) {
 function buildCardInnerHtml(item) {
   const generationDisabled = isGenerationDisabled();
   const [badgeText, badgeClass] = getStatusBadgeInfo(item);
+  const hasSourcePreview = UI.hasReadySourcePreview(item);
+
+  let sourceHtml = "";
+  if (hasSourcePreview) {
+    sourceHtml = `<img src="${item.previewUrl}" alt="${escapeHtml(item.name)} 原图" onerror="handleSourcePreviewImageError('${item.uid}')" />`;
+  } else if (item.previewStatus === "loading") {
+    sourceHtml = `<div class="placeholder-state"><div class="spinner"></div><span>原图预览解析中...</span></div>`;
+  } else {
+    sourceHtml = `<div class="placeholder-state"><span>原图预览不可用</span><span>仍可尝试生成</span></div>`;
+  }
 
   let resultHtml = "";
   if (item.status === "done" && item.result) {
@@ -918,8 +1073,8 @@ function buildCardInnerHtml(item) {
       <span class="badge ${badgeClass}">${badgeText}</span>
     </div>
     <div class="compare-pair">
-      <div class="img-pane">
-        <img src="${item.previewUrl}" alt="${escapeHtml(item.name)} 原图" />
+      <div class="img-pane source-pane">
+        ${sourceHtml}
         <span class="pane-label">原图</span>
       </div>
       <div class="img-pane result-pane">
@@ -929,7 +1084,7 @@ function buildCardInnerHtml(item) {
     <div class="item-meta">${metaHtml}</div>
     <div class="item-footer">
       <div class="item-footer-group">
-        ${item.result ? `<button class="btn btn-sm" type="button" onclick="openCompareModal('${item.uid}')">滑块对比</button>` : ""}
+        ${item.result ? `<button class="btn btn-sm" type="button" onclick="openCompareModal('${item.uid}')">${hasSourcePreview ? "滑块对比" : "质检大图"}</button>` : ""}
         <button class="btn btn-sm" type="button" data-role="single-run" onclick="runSingleItem('${item.uid}')" ${(item.status === "running" || generationDisabled) ? "disabled" : ""}>${item.result ? "重生成" : "单张生成"}</button>
       </div>
       <div class="item-footer-group">
@@ -976,7 +1131,7 @@ function syncRunningTimer() {
         if (!card) continue;
         const badge = card.querySelector(".badge-running");
         if (badge) badge.textContent = `生成中 ${sec}s`;
-        const hint = card.querySelector(".placeholder-state span");
+        const hint = card.querySelector(".result-pane .placeholder-state span");
         if (hint) hint.textContent = `棚拍白底生成中（${sec}s）...`;
       }
     }, 1000);
@@ -1104,6 +1259,7 @@ function removeItem(uid) {
   const index = queueItems.findIndex((item) => item.uid === uid);
   if (index === -1) return;
   const [removed] = queueItems.splice(index, 1);
+  abortSourcePreview(removed);
   const card = document.querySelector(`.item-card[data-uid="${uid}"]`);
   if (card) card.remove();
   syncToolbarUI();
@@ -1111,6 +1267,7 @@ function removeItem(uid) {
   const revokeTimer = setTimeout(() => {
     if (!queueItems.some((item) => item.uid === removed.uid) && removed.previewUrl) {
       URL.revokeObjectURL(removed.previewUrl);
+      removed.previewUrl = "";
     }
   }, 6000);
 
@@ -1120,6 +1277,9 @@ function removeItem(uid) {
       clearTimeout(revokeTimer);
       queueItems.splice(Math.min(index, queueItems.length), 0, removed);
       renderQueue();
+      if (removed.previewStatus === "loading") {
+        enqueueSourcePreview(removed);
+      }
       showToast("已恢复图片");
     },
   });
@@ -1140,6 +1300,7 @@ async function clearQueue() {
     if (!confirmed) return;
   }
   for (const item of queueItems) {
+    abortSourcePreview(item);
     if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
   }
   queueItems = [];
@@ -1429,6 +1590,13 @@ function getComparableQueueItems() {
   return getCompletedBatchItems();
 }
 
+function applyCompareModalSingleMode(stage) {
+  stage.classList.add("single-mode");
+  document.getElementById("compareSlider").hidden = true;
+  document.getElementById("modalOrigImg").src = BLANK_IMG;
+  document.getElementById("sliderAfterWrap").style.clipPath = "inset(0 0 0 0%)";
+}
+
 function renderCompareModalForQueue(item) {
   const list = getComparableQueueItems();
   const idx = list.findIndex((entry) => entry.uid === item.uid);
@@ -1436,12 +1604,18 @@ function renderCompareModalForQueue(item) {
   activeCompareMode = "queue";
 
   const stage = document.getElementById("sliderStage");
-  stage.classList.remove("single-mode");
-  document.getElementById("compareSlider").hidden = false;
+  const hasSourcePreview = UI.hasReadySourcePreview(item);
   document.getElementById("modalTitle").textContent = `${item.name}（${idx + 1}/${list.length}）`;
-  document.getElementById("modalOrigImg").src = item.previewUrl;
   document.getElementById("modalResultImg").src = `${item.result.url}?t=${item.result.created_at}`;
   document.getElementById("modalMetaText").textContent = UI.formatResultSummary(item.result);
+  if (hasSourcePreview) {
+    stage.classList.remove("single-mode");
+    document.getElementById("compareSlider").hidden = false;
+    document.getElementById("modalOrigImg").src = item.previewUrl;
+    updateSlider(50);
+  } else {
+    applyCompareModalSingleMode(stage);
+  }
 
   const dl = document.getElementById("modalDownloadLink");
   dl.href = item.result.url;
@@ -1453,8 +1627,6 @@ function renderCompareModalForQueue(item) {
   nextBtn.hidden = list.length <= 1;
   prevBtn.disabled = idx <= 0;
   nextBtn.disabled = idx >= list.length - 1;
-
-  updateSlider(50);
 }
 
 function openCompareModal(uid) {
@@ -1477,12 +1649,9 @@ function openHistoryPreviewModal(index) {
   activeCompareUid = String(index);
 
   const stage = document.getElementById("sliderStage");
-  stage.classList.add("single-mode");
-  document.getElementById("compareSlider").hidden = true;
+  applyCompareModalSingleMode(stage);
   document.getElementById("modalTitle").textContent = `${item.orig_name}（${index + 1}/${historyItems.length}）`;
-  document.getElementById("modalOrigImg").src = BLANK_IMG;
   document.getElementById("modalResultImg").src = item.url;
-  document.getElementById("sliderAfterWrap").style.clipPath = "inset(0 0 0 0%)";
   document.getElementById("modalMetaText").textContent = UI.formatResultSummary(item);
 
   const dl = document.getElementById("modalDownloadLink");
@@ -1657,9 +1826,9 @@ function bindStudioEvents() {
     if (!items) return;
     const files = [];
     for (const entry of items) {
-      if (entry.type.startsWith("image/")) {
+      if (entry.kind === "file") {
         const blob = entry.getAsFile();
-        if (blob) files.push(blob);
+        if (blob && UI.isSupportedSourceImageFile(blob)) files.push(blob);
       }
     }
     if (files.length) addFiles(files);

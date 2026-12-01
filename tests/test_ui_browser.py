@@ -50,8 +50,12 @@ function buildDocumentHtml() {
   const faviconSvg = fs.readFileSync(path.join(staticDir, "favicon.svg"), "utf-8");
   const faviconDataUrl = `data:image/svg+xml;base64,${Buffer.from(faviconSvg, "utf-8").toString("base64")}`;
   const fetchStub = `
-    window.fetch = async (url) => {
+    window.fetch = async (url, options) => {
       const u = String(url);
+      if (typeof window.__testFetchOverride === "function") {
+        const custom = await window.__testFetchOverride(u, options);
+        if (custom) return custom;
+      }
       if (u.startsWith("/api/config")) {
         return new Response(${JSON.stringify(mockConfigJson)}, {
           status: 200,
@@ -434,3 +438,194 @@ def test_quality_option_labels_sync_across_model_lifecycle(
     assert result["labelsAfterChange"] == expected_25
     assert result["labelsAfterRevert"] == expected_26
     assert result["labelsAfterReset"] == expected_25
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_heic_import_async_preview_fallback_and_modal_degrade(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    probe_js = """
+      // Valid 1x1 PNG bytes so Chrome decodes the preview blob cleanly
+      const validPreviewBytes = Uint8Array.from(
+        atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="),
+        (ch) => ch.charCodeAt(0)
+      );
+      const corruptPreviewBytes = new Uint8Array([0xff, 0xd8, 0x00, 0x00]);
+      const previewCalls = [];
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const queuedResolvers = [];
+      window.__testFetchOverride = async (url, options) => {
+        if (url === "/api/preview") {
+          const file = options && options.body && options.body.get("file");
+          const name = file ? file.name : "";
+          previewCalls.push(name);
+          inFlight += 1;
+          if (inFlight > maxInFlight) maxInFlight = inFlight;
+          const release = () => {
+            inFlight = Math.max(0, inFlight - 1);
+          };
+          if (name === "broken.heic") {
+            release();
+            return new Response(JSON.stringify({ detail: "decode error" }), {
+              status: 400,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (name === "corrupt200.heic") {
+            release();
+            return new Response(corruptPreviewBytes, {
+              status: 200,
+              headers: { "Content-Type": "image/jpeg" },
+            });
+          }
+          if (name === "slow.heic") {
+            return await new Promise((resolve, reject) => {
+              const signal = options && options.signal;
+              if (signal) {
+                signal.addEventListener("abort", () => {
+                  window.__abortedSlowPreview = true;
+                  release();
+                  reject(new DOMException("Aborted", "AbortError"));
+                });
+              }
+            });
+          }
+          if (name.startsWith("cap_")) {
+            return await new Promise((resolve) => {
+              queuedResolvers.push(() => {
+                release();
+                resolve(new Response(validPreviewBytes, {
+                  status: 200,
+                  headers: { "Content-Type": "image/png" },
+                }));
+              });
+            });
+          }
+          release();
+          return new Response(validPreviewBytes, {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        return null;
+      };
+
+      // First verify bounded concurrency (cap 4) with 6 HEIC files via DataTransfer drop
+      const capFiles = Array.from({ length: 6 }, (_, idx) =>
+        new File([new Uint8Array([idx + 1])], `cap_${idx}.heic`, { type: "" })
+      );
+      const dt = new DataTransfer();
+      for (const f of capFiles) dt.items.add(f);
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", { value: dt });
+      document.getElementById("dropzone").dispatchEvent(dropEvent);
+      await new Promise((r) => setTimeout(r, 40));
+      const capPeakBeforeRelease = maxInFlight;
+      while (queuedResolvers.length > 0) {
+        const pending = queuedResolvers.splice(0, queuedResolvers.length);
+        for (const fn of pending) fn();
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      const capPeakOverall = maxInFlight;
+
+      // Now exercise ready decode, HTTP 400 error, corrupt HTTP 200 decode error, and abort on remove
+      const goodHeic = new File([new Uint8Array([1, 2, 3])], "good.HEIC", { type: "" });
+      const brokenHeic = new File([new Uint8Array([4, 5, 6])], "broken.heic", { type: "image/heic" });
+      const corrupt200Heic = new File([new Uint8Array([9, 9, 9])], "corrupt200.heic", { type: "" });
+      const slowHeic = new File([new Uint8Array([7, 8, 9])], "slow.heic", { type: "" });
+      addFiles([goodHeic, brokenHeic, corrupt200Heic, slowHeic]);
+
+      const slowItem = queueItems.find((entry) => entry.name === "slow.heic");
+      const slowCardInitial = document.querySelector(`.item-card[data-uid="${slowItem.uid}"]`);
+      const slowInitialShowsLoading = Boolean(
+        slowCardInitial && slowCardInitial.querySelector(".source-pane .spinner")
+      );
+
+      await new Promise((r) => setTimeout(r, 120));
+
+      const goodItem = queueItems.find((entry) => entry.name === "good.HEIC");
+      const brokenItem = queueItems.find((entry) => entry.name === "broken.heic");
+      const corrupt200Item = queueItems.find((entry) => entry.name === "corrupt200.heic");
+      const goodCard = document.querySelector(`.item-card[data-uid="${goodItem.uid}"]`);
+      const brokenCard = document.querySelector(`.item-card[data-uid="${brokenItem.uid}"]`);
+      const corrupt200Card = document.querySelector(`.item-card[data-uid="${corrupt200Item.uid}"]`);
+      const goodImg = goodCard ? goodCard.querySelector(".source-pane img") : null;
+      if (goodImg && !goodImg.complete) {
+        await new Promise((r) => {
+          goodImg.addEventListener("load", r, { once: true });
+          goodImg.addEventListener("error", r, { once: true });
+        });
+      }
+      const goodPreviewDecoded = Boolean(
+        goodImg && goodImg.complete && goodImg.naturalWidth > 0
+      );
+      const brokenHasPlaceholder = Boolean(
+        brokenCard &&
+          !brokenCard.querySelector(".source-pane img") &&
+          brokenCard.textContent.includes("原图预览不可用")
+      );
+      const corrupt200HasPlaceholder = Boolean(
+        corrupt200Card &&
+          !corrupt200Card.querySelector(".source-pane img") &&
+          corrupt200Card.textContent.includes("原图预览不可用") &&
+          corrupt200Item.previewStatus === "error"
+      );
+
+      brokenItem.status = "done";
+      brokenItem.result = {
+        url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        created_at: 1,
+        output_size: "1000x1000",
+        size_kb: 12.3,
+        export_filename: "broken_white.png",
+      };
+      patchCardElement(brokenItem);
+      openCompareModal(brokenItem.uid);
+      const brokenModalSingleMode = document
+        .getElementById("sliderStage")
+        .classList.contains("single-mode");
+      const brokenSliderHidden = document.getElementById("compareSlider").hidden;
+      closeModal();
+
+      removeItem(slowItem.uid);
+      await new Promise((r) => setTimeout(r, 30));
+
+      return {
+        previewCalls,
+        capPeakBeforeRelease,
+        capPeakOverall,
+        slowInitialShowsLoading,
+        goodPreviewDecoded,
+        brokenHasPlaceholder,
+        corrupt200HasPlaceholder,
+        brokenModalSingleMode,
+        brokenSliderHidden,
+        abortedSlowPreview: Boolean(window.__abortedSlowPreview),
+      };
+    """
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-profile-heic",
+        probe_js,
+    )
+
+    assert result["capPeakBeforeRelease"] == 4
+    assert result["capPeakOverall"] == 4
+    assert {"good.HEIC", "broken.heic", "corrupt200.heic", "slow.heic"}.issubset(
+        set(result["previewCalls"])
+    )
+    assert result["slowInitialShowsLoading"] is True
+    assert result["goodPreviewDecoded"] is True
+    assert result["brokenHasPlaceholder"] is True
+    assert result["corrupt200HasPlaceholder"] is True
+    assert result["brokenModalSingleMode"] is True
+    assert result["brokenSliderHidden"] is True
+    assert result["abortedSlowPreview"] is True

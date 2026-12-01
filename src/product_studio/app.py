@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import binascii
 import io
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Annotated, Any, TypedDict, cast
 
 import httpx
+import pillow_heif
 from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
@@ -33,7 +35,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from PIL import Image, ImageOps
+from PIL import Image, ImageCms, ImageOps
 from pydantic import BaseModel
 
 from product_studio.balance import (
@@ -62,6 +64,11 @@ HEALTHZ_PATH = "/healthz"
 DEFAULT_GATEWAY_URL = "https://api.openai.com/v1"
 MAX_INPUT_EDGE_PX = 2048
 INPUT_JPEG_QUALITY = 95
+PREVIEW_MAX_EDGE_PX = 1200
+PREVIEW_JPEG_QUALITY = 85
+
+pillow_heif.register_heif_opener()
+_SRGB_PROFILE = ImageCms.createProfile("sRGB")
 
 INTERNAL_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{12}_(.+)$", re.IGNORECASE)
 
@@ -286,42 +293,86 @@ def get_api_config() -> tuple[str, str]:
     return api_key, base_url
 
 
-def preprocess_image(
+def _convert_icc_to_srgb(
+    image: Image.Image,
+    icc_profile: bytes | None,
+    *,
+    output_mode: str,
+) -> Image.Image:
+    if not icc_profile:
+        return image
+    source = image.convert(output_mode) if image.mode == "P" else image
+    try:
+        converted = ImageCms.profileToProfile(
+            source,
+            io.BytesIO(icc_profile),
+            _SRGB_PROFILE,
+            renderingIntent=ImageCms.Intent.PERCEPTUAL,
+            outputMode=output_mode,
+        )
+    except (ImageCms.PyCMSError, OSError, ValueError):
+        return image
+    return converted if converted is not None else image
+
+
+def _normalize_source_image(
     raw_bytes: bytes,
-) -> tuple[bytes, dict[str, Any]]:
+) -> tuple[Image.Image, tuple[int, int], list[str]]:
     opened_image: Image.Image = Image.open(io.BytesIO(raw_bytes))
     transposed = ImageOps.exif_transpose(opened_image)
     image: Image.Image = transposed if transposed is not None else opened_image
-    orig_width, orig_height = image.size
+    orig_size = image.size
+    raw_icc = image.info.get("icc_profile") or opened_image.info.get("icc_profile")
+    icc_profile = raw_icc if isinstance(raw_icc, bytes) else None
     actions: list[str] = []
 
     if image.has_transparency_data:
         white_canvas = Image.new("RGB", image.size, (255, 255, 255))
-        rgba_image = image.convert("RGBA")
+        rgba_image = _convert_icc_to_srgb(
+            image.convert("RGBA"), icc_profile, output_mode="RGBA"
+        )
         white_canvas.paste(rgba_image, mask=rgba_image.split()[3])
         image = white_canvas
         actions.append("透明底转白底")
-    elif image.mode != "RGB":
-        image = image.convert("RGB")
+    else:
+        image = _convert_icc_to_srgb(image, icc_profile, output_mode="RGB")
+        if image.mode != "RGB":
+            image = image.convert("RGB")
 
-    width, height = image.size
-    if max(width, height) > MAX_INPUT_EDGE_PX:
-        image.thumbnail(
-            (MAX_INPUT_EDGE_PX, MAX_INPUT_EDGE_PX), Image.Resampling.LANCZOS
-        )
-        actions.append(f"高像素等比压缩至 {image.width}x{image.height}")
+    return image, orig_size, actions
 
-    if not actions:
-        actions.append("标准 RGB 直传")
 
+def _resize_and_encode_jpeg(
+    image: Image.Image,
+    *,
+    max_edge_px: int,
+    quality: int,
+) -> tuple[bytes, bool]:
+    resized = False
+    if max(image.size) > max_edge_px:
+        image.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
+        resized = True
     output_buffer = io.BytesIO()
     image.save(
         output_buffer,
         format="JPEG",
-        quality=INPUT_JPEG_QUALITY,
+        quality=quality,
         optimize=True,
     )
-    processed_bytes = output_buffer.getvalue()
+    return output_buffer.getvalue(), resized
+
+
+def preprocess_image(
+    raw_bytes: bytes,
+) -> tuple[bytes, dict[str, Any]]:
+    image, (orig_width, orig_height), actions = _normalize_source_image(raw_bytes)
+    processed_bytes, resized = _resize_and_encode_jpeg(
+        image, max_edge_px=MAX_INPUT_EDGE_PX, quality=INPUT_JPEG_QUALITY
+    )
+    if resized:
+        actions.append(f"高像素等比压缩至 {image.width}x{image.height}")
+    if not actions:
+        actions.append("标准 RGB 直传")
 
     report = {
         "orig_size": f"{orig_width}x{orig_height}",
@@ -330,6 +381,14 @@ def preprocess_image(
         "input_kb": round(len(processed_bytes) / 1024, 1),
     }
     return processed_bytes, report
+
+
+def render_preview_image(raw_bytes: bytes) -> bytes:
+    image, _, _ = _normalize_source_image(raw_bytes)
+    preview_bytes, _ = _resize_and_encode_jpeg(
+        image, max_edge_px=PREVIEW_MAX_EDGE_PX, quality=PREVIEW_JPEG_QUALITY
+    )
+    return preview_bytes
 
 
 def postprocess_output(
@@ -416,6 +475,24 @@ async def get_balance(
 ) -> JSONResponse:
     api_key, _ = get_api_config()
     return JSONResponse(ledger.get_status(api_key))
+
+
+@router.post("/api/preview")
+async def preview_source_image(
+    file: Annotated[UploadFile, File()],
+) -> Response:
+    source_bytes = await file.read()
+    if not source_bytes:
+        raise HTTPException(status_code=400, detail="上传的图片为空")
+    try:
+        preview_bytes = await asyncio.to_thread(render_preview_image, source_bytes)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"原图预览解析失败: {exc}") from exc
+    return Response(
+        content=preview_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.post("/api/generate")
