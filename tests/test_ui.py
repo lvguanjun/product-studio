@@ -937,7 +937,7 @@ def test_file_input_accept_and_copy_include_heic(
     assert "HEIC" in html
 
 
-def test_builtin_scene_preset_is_single_and_preserves_original_framing(
+def test_builtin_scene_preset_is_single_and_covers_cutouts_and_conditional_framing(
     ui_client: TestClient, auth_headers: dict[str, str]
 ) -> None:
     resp = ui_client.get("/api/config", headers=auth_headers)
@@ -946,9 +946,33 @@ def test_builtin_scene_preset_is_single_and_preserves_original_framing(
     assert len(presets) == 1
     preset = presets[0]
     assert preset["id"] == "aliexpress_white"
+    assert preset["name"] == "速卖通白底主图"
+    assert "完整居中" in preset["tag"]
+    assert "裁切不补全" in preset["tag"]
+    assert "镂空" in preset["description"]
     prompt = preset["prompt"].lower()
-    assert "do not complete" in prompt
-    assert "partially shown" in prompt
-    assert "relative position" in prompt
-    assert "80%" not in prompt
-    assert "place it centered" not in prompt
+
+    assert "isolate" in prompt
+    assert "interior holes" in prompt
+    assert "cutouts" in prompt
+    assert "app ui overlays" in prompt
+    assert "locally covered surface" in prompt
+    assert "75–80%" in prompt
+    assert "contact shadow" in prompt
+    assert "never outpaint" in prompt
+    assert "extra drop shadow" in prompt
+    assert "pad outside" in prompt
+    assert "on-device screens" in prompt
+    assert "authenticity takes priority over sharpness" in prompt
+    assert "ambient casts" in prompt
+
+
+def test_index_initial_prompt_summary_matches_builtin_scene_preset(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    html, _ = _parse_index_html(ui_client, auth_headers)
+    assert (
+        '<span class="prompt-summary-preset" id="promptSummaryPreset">速卖通白底主图</span>'
+        in html
+    )
+    assert "速卖通白底主图（推荐）" not in html

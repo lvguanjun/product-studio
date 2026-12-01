@@ -108,17 +108,21 @@ PRESETS = [
     {
         "id": "aliexpress_white",
         "name": "速卖通白底主图",
-        "tag": "忠实原图 / 不补全 / 相对位置不变",
-        "description": "严格遵循原图商品主体换纯白底，去除杂乱背景与截图 UI；绝不补全缺失或被裁切的半截细节，不移动或居中商品主体。",
+        "tag": "彻底白底 / 完整居中 / 裁切不补全",
+        "description": "提取商品主体换纯白底（含内部镂空与缝隙），去除截图 UI 与桌面反光色偏；完整商品自动居中 75–80%，局部裁切图严格保留原构图且绝不补全。",
         "prompt": (
-            "Replace only the background of this image with a clean pure solid white (#FFFFFF) studio background for an e-commerce product photo, "
-            "while strictly preserving the original product subject exactly as it appears in the source image. "
-            "Do NOT complete, extend, outpaint, reconstruct, or invent any missing, occluded, or out-of-frame parts of the product under any circumstances. "
-            "If the product is only partially shown or cropped/cut off by the frame edges in the source image, keep it identically partial and cropped at the exact same edges—"
-            "never fill in the missing half and never pull or move a cropped product into the center. "
-            "Preserve the product subject's exact relative position, scale, framing, cropping, shape, proportions, colors, textures, printed logos, and all text/numbers without shifting, re-centering, or resizing it. "
-            "Completely remove any original background surface, webpage text, watermarks, app UI elements, price tags, thumbnails, and mouse cursor arrows. "
-            "Keep clean, even commercial studio lighting with at most a very subtle natural contact shadow only where the product already rests."
+            "Isolate only the main physical product from this image onto a clean, uniform pure solid white (#FFFFFF) studio background for an e-commerce product photo. "
+            "Completely remove all original background surfaces—including both the exterior background and any original background visible through interior holes, cutouts, handles, gaps, and transparent areas—"
+            "as well as any unrelated objects, webpage text, watermarks, app UI overlays, price tags, thumbnails, and mouse cursor arrows. "
+            "If an external overlay or watermark covers part of the product, faithfully restore only that locally covered surface without inventing new features.\n\n"
+            "Framing:\n"
+            "- If the entire product is clearly visible inside the frame, center it on pure white (#FFFFFF) at about 75–80% of the canvas with balanced white margins, uniform scaling, and a very subtle natural contact shadow beneath it.\n"
+            "- If any part of the product is cropped by the frame edges, shown only partially, or photographed as a close-up detail (or whenever uncertain), preserve the exact original crop, cutoff edges, position, proportions, and framing: "
+            "never outpaint, extend, reconstruct, or recenter missing parts, do not add extra drop shadow, and if square framing is needed, pad outside the original image boundaries with pure white (#FFFFFF) without stretching.\n\n"
+            "Fidelity & lighting:\n"
+            "Strictly preserve the real product's exact shape, proportions, inherent colors, textures, logos, printed/engraved text, numbers, button symbols, and on-device screens; "
+            "never rewrite, spell-check, invent, or artificially sharpen blurry or cropped characters—authenticity takes priority over sharpness. "
+            "Apply clean, even commercial studio lighting with subtle white balance correction to neutralize colored ambient casts or reflections from the original background while keeping true product colors accurate."
         ),
     },
 ]
