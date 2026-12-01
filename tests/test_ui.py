@@ -961,7 +961,8 @@ def test_builtin_scene_preset_is_single_and_covers_cutouts_and_conditional_frami
     assert "contact shadow" in prompt
     assert "never outpaint" in prompt
     assert "extra drop shadow" in prompt
-    assert "pad outside" in prompt
+    assert "pad outside" not in prompt
+    assert "partial symbols" in prompt
     assert "on-device screens" in prompt
     assert "authenticity takes priority over sharpness" in prompt
     assert "ambient casts" in prompt
@@ -976,3 +977,23 @@ def test_index_initial_prompt_summary_matches_builtin_scene_preset(
         in html
     )
     assert "速卖通白底主图（推荐）" not in html
+
+
+@pytest.mark.node
+def test_format_export_size_label_maps_native_to_source_aspect_copy() -> None:
+    assert _run_node_eval('ui.formatExportSizeLabel("native")') == "原图比例"
+    assert _run_node_eval('ui.formatExportSizeLabel("1000x1000")') == "1000x1000"
+    assert _run_node_eval('ui.formatExportSizeLabel("800x800")') == "800x800"
+
+
+def test_frontend_uses_auto_upstream_size_and_native_source_aspect_copy(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    html, _ = _parse_index_html(ui_client, auth_headers)
+    assert '<option value="native">原图比例（模型原生）</option>' in html
+    assert "1024×1024（模型原生）" not in html
+
+    studio_js = ui_client.get("/static/studio.js", headers=auth_headers).text
+    assert 'formData.append("size", "auto")' in studio_js
+    assert 'formData.append("size", "1024x1024")' not in studio_js
+    assert "UI.formatExportSizeLabel(" in studio_js

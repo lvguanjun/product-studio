@@ -246,6 +246,10 @@
     return `${normalizedQuality}（${description} · 约 ${priceText}/张）`;
   }
 
+  function formatExportSizeLabel(exportSize) {
+    return exportSize === "native" ? "原图比例" : String(exportSize || "");
+  }
+
   function parseRetryAfterSeconds(rawHeader) {
     if (rawHeader == null) return null;
     const text = String(rawHeader).trim();
@@ -527,6 +531,7 @@
     estimateUnitCostUsd,
     estimateBatchCostUsd,
     formatQualityOptionLabel,
+    formatExportSizeLabel,
     formatFriendlyError,
     deriveExportFilename,
     planBatchExportNames,

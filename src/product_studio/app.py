@@ -44,6 +44,7 @@ from product_studio.balance import (
     compute_key_fingerprint,
     resolve_record_cost,
 )
+from product_studio.postprocess import postprocess_product_image
 from product_studio.settings import (
     FACTORY_DEFAULTS,
     AdvancedSettings,
@@ -118,7 +119,7 @@ PRESETS = [
             "Framing:\n"
             "- If the entire product is clearly visible inside the frame, center it on pure white (#FFFFFF) at about 75–80% of the canvas with balanced white margins, uniform scaling, and a very subtle natural contact shadow beneath it.\n"
             "- If any part of the product is cropped by the frame edges, shown only partially, or photographed as a close-up detail (or whenever uncertain), preserve the exact original crop, cutoff edges, position, proportions, and framing: "
-            "never outpaint, extend, reconstruct, or recenter missing parts, do not add extra drop shadow, and if square framing is needed, pad outside the original image boundaries with pure white (#FFFFFF) without stretching.\n\n"
+            "never outpaint, extend, reconstruct, complete edge-cropped casing/buttons/partial symbols/text, or recenter missing parts, and do not add extra drop shadow.\n\n"
             "Fidelity & lighting:\n"
             "Strictly preserve the real product's exact shape, proportions, inherent colors, textures, logos, printed/engraved text, numbers, button symbols, and on-device screens; "
             "never rewrite, spell-check, invent, or artificially sharpen blurry or cropped characters—authenticity takes priority over sharpness. "
@@ -363,37 +364,6 @@ def render_preview_image(raw_bytes: bytes) -> bytes:
     return preview_bytes
 
 
-def postprocess_output(
-    raw_bytes: bytes,
-    export_size: str = "native",
-    export_format: str = "png",
-) -> tuple[bytes, str, str, str]:
-    image: Image.Image = Image.open(io.BytesIO(raw_bytes))
-    if image.mode != "RGB":
-        white_canvas = Image.new("RGB", image.size, (255, 255, 255))
-        rgba_image = image.convert("RGBA")
-        white_canvas.paste(rgba_image, mask=rgba_image.split()[3])
-        image = white_canvas
-
-    if export_size in ("1000x1000", "800x800"):
-        target_edge = int(export_size.split("x")[0])
-        image = ImageOps.fit(
-            image, (target_edge, target_edge), method=Image.Resampling.LANCZOS
-        )
-
-    final_dims = f"{image.width}x{image.height}"
-    fmt = export_format.lower()
-    buffer = io.BytesIO()
-    if fmt in ("jpg", "jpeg"):
-        image.save(buffer, format="JPEG", quality=94, optimize=True)
-        return buffer.getvalue(), "jpg", "image/jpeg", final_dims
-    if fmt == "webp":
-        image.save(buffer, format="WEBP", quality=92, method=6)
-        return buffer.getvalue(), "webp", "image/webp", final_dims
-    image.save(buffer, format="PNG", optimize=True)
-    return buffer.getvalue(), "png", "image/png", final_dims
-
-
 @router.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -476,7 +446,7 @@ async def generate_image(
     upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
     model: Annotated[ModelId, Form()] = "gpt-image-2.5-sunburst",
     quality: Annotated[str, Form()] = "medium",
-    size: Annotated[str, Form()] = "1024x1024",
+    size: Annotated[str, Form()] = "auto",
     export_size: Annotated[str, Form()] = "1000x1000",
     export_format: Annotated[str, Form()] = "png",
 ) -> JSONResponse:
@@ -619,7 +589,7 @@ async def generate_image(
         raise HTTPException(status_code=502, detail="API 未返回图片数据")
 
     raw_generated = base64.b64decode(charged_outcome.b64_image)
-    final_bytes, ext, mime_type, final_dims = postprocess_output(
+    final_bytes, ext, mime_type, final_dims = postprocess_product_image(
         raw_generated, export_size=export_size, export_format=export_format
     )
 

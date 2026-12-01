@@ -689,7 +689,7 @@ function updateParamSummary() {
   const summaryBtn = document.getElementById("paramSummaryBtn");
   if (!summaryBtn) return;
   const current = readAdvancedSettings();
-  const sizeLabel = current.exportSize === "native" ? "1024×1024" : current.exportSize;
+  const sizeLabel = UI.formatExportSizeLabel(current.exportSize);
   summaryBtn.textContent = `${current.quality} · ${sizeLabel} ${String(current.exportFormat).toUpperCase()} · ${current.concurrency}路并发`;
 }
 
@@ -1314,7 +1314,7 @@ function buildFormData(file) {
   formData.append("prompt", document.getElementById("promptInput").value.trim());
   formData.append("model", document.getElementById("modelSelect").value);
   formData.append("quality", document.getElementById("qualitySelect").value);
-  formData.append("size", "1024x1024");
+  formData.append("size", "auto");
   formData.append("export_size", document.getElementById("exportSizeSelect").value);
   formData.append("export_format", document.getElementById("exportFormatSelect").value);
   return formData;
@@ -1392,7 +1392,7 @@ async function startOrStopBatch() {
     const confirmed = await openAppDialog({
       title: `重新生成全部 ${queueItems.length} 张？`,
       message: "将按当前提示词与参数重新调用生图接口并产生费用。",
-      detail: `预计费用：约 ${formatUsd(est, 2)} · 场景：${active ? active.name : "自定义"} · ${settings.quality} / ${settings.exportSize}`,
+      detail: `预计费用：约 ${formatUsd(est, 2)} · 场景：${active ? active.name : "自定义"} · ${settings.quality} / ${UI.formatExportSizeLabel(settings.exportSize)}`,
       confirmLabel: "开始重新生成",
     });
     if (!confirmed) return;
