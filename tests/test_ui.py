@@ -935,3 +935,20 @@ def test_file_input_accept_and_copy_include_heic(
     assert ".heic" in accept
     assert ".heif" in accept
     assert "HEIC" in html
+
+
+def test_builtin_scene_preset_is_single_and_preserves_original_framing(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    resp = ui_client.get("/api/config", headers=auth_headers)
+    assert resp.status_code == 200
+    presets = resp.json()["presets"]
+    assert len(presets) == 1
+    preset = presets[0]
+    assert preset["id"] == "aliexpress_white"
+    prompt = preset["prompt"].lower()
+    assert "do not complete" in prompt
+    assert "partially shown" in prompt
+    assert "relative position" in prompt
+    assert "80%" not in prompt
+    assert "place it centered" not in prompt

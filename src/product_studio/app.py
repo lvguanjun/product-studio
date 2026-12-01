@@ -107,50 +107,18 @@ def allocate_unique_export_filename(
 PRESETS = [
     {
         "id": "aliexpress_white",
-        "name": "速卖通白底主图（推荐）",
-        "tag": "去截图UI / 去鼠标 / 保小字",
-        "description": "从实拍图或手机/网页截图中精准提取商品，换纯白底并保留包装文字与 Logo。",
+        "name": "速卖通白底主图",
+        "tag": "忠实原图 / 不补全 / 相对位置不变",
+        "description": "严格遵循原图商品主体换纯白底，去除杂乱背景与截图 UI；绝不补全缺失或被裁切的半截细节，不移动或居中商品主体。",
         "prompt": (
-            "Extract only the main product from this image and place it centered on a clean pure solid white (#FFFFFF) studio background "
-            "for an AliExpress e-commerce main product photo (product occupies about 80% of the frame with balanced white margins). "
-            "Completely remove any background surface, webpage text, watermarks, app UI elements, price tags, thumbnails, and mouse cursor arrows. "
-            "Cleanly reconstruct any covered letters or edges. Keep the product's exact shape, proportions, colors, printed logo, and all text/numbers strictly accurate and sharp. "
-            "Use clean even commercial studio lighting with a very subtle natural contact shadow beneath the product."
-        ),
-    },
-    {
-        "id": "handheld_cleanup",
-        "name": "去手 / 杂乱实拍棚拍化",
-        "tag": "去人手 / 摆正视角 / 提质感",
-        "description": "适合手持实拍或桌面杂乱光线差的照片，去除人手与杂物并统一棚拍打光。",
-        "prompt": (
-            "Extract only the main product from this photo and render it as a crisp commercial studio product photograph on a pure solid white (#FFFFFF) background. "
-            "Completely remove human hands, fingers, clutter, tabletops, cables, and shadows from the original background, seamlessly reconstructing any occluded parts of the product. "
-            "Straighten slight camera tilt, balance exposure and white balance, preserve every real detail, logo, label, and texture faithfully, "
-            "center the product occupying about 80% of the frame with a soft natural contact shadow directly underneath."
-        ),
-    },
-    {
-        "id": "strict_pure_white",
-        "name": "极简绝对纯白（无阴影）",
-        "tag": "RGB 255,255,255 / 严格过审",
-        "description": "无底部阴影、边缘利落，适合对纯白底检测特别严格的类目。",
-        "prompt": (
-            "Isolate only the main product from this image onto a 100% pure flat solid white (#FFFFFF) background with no cast shadow, no gradient, and no floor line. "
-            "Remove all UI overlays, watermarks, cursors, and background objects completely. "
-            "Center the product neatly occupying about 80% of the square frame with crisp edges, accurate colors, and sharp faithful printed text and logos."
-        ),
-    },
-    {
-        "id": "premium_3c",
-        "name": "3C / 包装盒高质感白底",
-        "tag": "立体光影 / 锐利边缘",
-        "description": "增强包装盒与数码配件的材质立体感与高光层次，适合高客单价主图。",
-        "prompt": (
-            "Transform the main product from this image into a high-end commercial studio hero product photo on a pure white (#FFFFFF) background. "
-            "Remove all surrounding interface elements, text overlays, backgrounds, dust, glare, and cursor icons. "
-            "Enhance surface cleanliness, crisp edges, and studio softbox lighting while keeping the product geometry, colors, stickers, logos, and all printed text 100% accurate and readable. "
-            "Center the product cleanly at ~80% frame fill with a subtle refined studio grounding shadow."
+            "Replace only the background of this image with a clean pure solid white (#FFFFFF) studio background for an e-commerce product photo, "
+            "while strictly preserving the original product subject exactly as it appears in the source image. "
+            "Do NOT complete, extend, outpaint, reconstruct, or invent any missing, occluded, or out-of-frame parts of the product under any circumstances. "
+            "If the product is only partially shown or cropped/cut off by the frame edges in the source image, keep it identically partial and cropped at the exact same edges—"
+            "never fill in the missing half and never pull or move a cropped product into the center. "
+            "Preserve the product subject's exact relative position, scale, framing, cropping, shape, proportions, colors, textures, printed logos, and all text/numbers without shifting, re-centering, or resizing it. "
+            "Completely remove any original background surface, webpage text, watermarks, app UI elements, price tags, thumbnails, and mouse cursor arrows. "
+            "Keep clean, even commercial studio lighting with at most a very subtle natural contact shadow only where the product already rests."
         ),
     },
 ]
