@@ -243,41 +243,125 @@ def test_result_meta_summary_shows_cost_and_omits_technical_noise() -> None:
 
 @pytest.mark.node
 def test_batch_cost_estimation_and_friendly_errors_without_preprocess_tags() -> None:
+    models_json = json.dumps(
+        [
+            {
+                "id": "gpt-image-2.5-sunburst",
+                "label": "gpt-image-2.5-sunburst（默认推荐）",
+                "unit_estimates_usd": {"low": 0.015, "medium": 0.04, "high": 0.12},
+            },
+            {
+                "id": "gpt-image-2.6-sunburst",
+                "label": "gpt-image-2.6-sunburst（精细编辑）",
+                "unit_estimates_usd": {"low": 0.035, "medium": 0.07, "high": 0.12},
+            },
+            {
+                "id": "gpt-image-2.6-flare",
+                "label": "gpt-image-2.6-flare（快速迭代）",
+                "unit_estimates_usd": {"low": 0.035, "medium": 0.07, "high": 0.12},
+            },
+        ]
+    )
+
+    assert (
+        _run_node_eval('ui.estimateUnitCostUsd("gpt-image-2.5-sunburst", "medium", [])')
+        is None
+    )
+    assert (
+        _run_node_eval(
+            'ui.estimateBatchCostUsd(5, "gpt-image-2.5-sunburst", "medium", [])'
+        )
+        is None
+    )
+    assert (
+        _run_node_eval(
+            'ui.formatQualityOptionLabel("gpt-image-2.5-sunburst", "low", [])'
+        )
+        == "low（快速省钱）"
+    )
+    assert (
+        _run_node_eval(
+            'ui.formatQualityOptionLabel("gpt-image-2.5-sunburst", "medium", [])'
+        )
+        == "medium（主力推荐）"
+    )
+    assert (
+        _run_node_eval(
+            'ui.formatQualityOptionLabel("gpt-image-2.5-sunburst", "high", [])'
+        )
+        == "high（最高细节）"
+    )
+
     est = _run_node_eval(
-        'ui.estimateBatchCostUsd(5, "gpt-image-2.5-sunburst", "medium")'
+        f'ui.estimateBatchCostUsd(5, "gpt-image-2.5-sunburst", "medium", {models_json})'
     )
     assert est == pytest.approx(0.2, abs=1e-3)
     est_26_low = _run_node_eval(
-        'ui.estimateBatchCostUsd(4, "gpt-image-2.6-sunburst", "low")'
+        f'ui.estimateBatchCostUsd(4, "gpt-image-2.6-sunburst", "low", {models_json})'
     )
     assert est_26_low == pytest.approx(0.14, abs=1e-3)
     est_26_med = _run_node_eval(
-        'ui.estimateBatchCostUsd(5, "gpt-image-2.6-flare", "medium")'
+        f'ui.estimateBatchCostUsd(5, "gpt-image-2.6-flare", "medium", {models_json})'
     )
     assert est_26_med == pytest.approx(0.35, abs=1e-3)
     est_26_high = _run_node_eval(
-        'ui.estimateBatchCostUsd(2, "gpt-image-2.6-sunburst", "high")'
+        f'ui.estimateBatchCostUsd(2, "gpt-image-2.6-sunburst", "high", {models_json})'
     )
     assert est_26_high == pytest.approx(0.24, abs=1e-3)
 
-    retired_est = _run_node_eval('ui.estimateUnitCostUsd("gpt-image-1-mini", "low")')
-    assert retired_est == pytest.approx(0.015, abs=1e-3)
+    retired_est = _run_node_eval(
+        f'ui.estimateUnitCostUsd("gpt-image-1-mini", "low", {models_json})'
+    )
+    assert retired_est is None
+    assert (
+        _run_node_eval(
+            f'ui.formatQualityOptionLabel("gpt-image-1-mini", "low", {models_json})'
+        )
+        == "low（快速省钱）"
+    )
 
     assert (
-        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.5-sunburst", "low")')
+        _run_node_eval(
+            f'ui.formatQualityOptionLabel("gpt-image-2.5-sunburst", "low", {models_json})'
+        )
         == "low（快速省钱 · 约 $0.015/张）"
     )
     assert (
-        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.6-sunburst", "low")')
+        _run_node_eval(
+            f'ui.formatQualityOptionLabel("gpt-image-2.6-sunburst", "low", {models_json})'
+        )
         == "low（快速省钱 · 约 $0.035/张）"
     )
     assert (
-        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.6-flare", "medium")')
+        _run_node_eval(
+            f'ui.formatQualityOptionLabel("gpt-image-2.6-flare", "medium", {models_json})'
+        )
         == "medium（主力推荐 · 约 $0.07/张）"
     )
     assert (
-        _run_node_eval('ui.formatQualityOptionLabel("gpt-image-2.6-flare", "high")')
+        _run_node_eval(
+            f'ui.formatQualityOptionLabel("gpt-image-2.6-flare", "high", {models_json})'
+        )
         == "high（最高细节 · 约 $0.12/张）"
+    )
+
+    custom_models_json = json.dumps(
+        [
+            {
+                "id": "custom-model",
+                "label": "custom-model",
+                "unit_estimates_usd": {"low": 0.025, "medium": 0.055, "high": 0.15},
+            }
+        ]
+    )
+    assert _run_node_eval(
+        f'ui.estimateBatchCostUsd(2, "custom-model", "medium", {custom_models_json})'
+    ) == pytest.approx(0.11, abs=1e-3)
+    assert (
+        _run_node_eval(
+            f'ui.formatQualityOptionLabel("custom-model", "low", {custom_models_json})'
+        )
+        == "low（快速省钱 · 约 $0.025/张）"
     )
 
     assert _run_node_eval("typeof ui.formatPreprocessTags") == "undefined"
@@ -997,3 +1081,20 @@ def test_frontend_uses_auto_upstream_size_and_native_source_aspect_copy(
     assert 'formData.append("size", "auto")' in studio_js
     assert 'formData.append("size", "1024x1024")' not in studio_js
     assert "UI.formatExportSizeLabel(" in studio_js
+
+
+def test_quality_select_markup_has_neutral_labels_without_hardcoded_prices(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    html, _ = _parse_index_html(ui_client, auth_headers)
+    assert '<option value="low">low（快速省钱）</option>' in html
+    assert '<option value="medium" selected>medium（主力推荐）</option>' in html
+    assert '<option value="high">high（最高细节）</option>' in html
+    assert "$0.015" not in html
+    assert "$0.04" not in html
+    assert "$0.12" not in html
+
+    ui_logic_js = ui_client.get("/static/ui_logic.js", headers=auth_headers).text
+    assert "MODEL_UNIT_ESTIMATE_USD" not in ui_logic_js
+    assert "0.015" not in ui_logic_js
+    assert "0.035" not in ui_logic_js

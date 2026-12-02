@@ -28,6 +28,7 @@ let factoryDefaults = {
 let globalDefaults = { ...factoryDefaults };
 let isSavingGlobalDefaults = false;
 let isConfigLoaded = false;
+let modelCatalog = [];
 
 let builtInPresets = [];
 let customPresets = [];
@@ -697,7 +698,7 @@ function syncQualityOptionLabels(model) {
   const qualitySelect = document.getElementById("qualitySelect");
   if (!qualitySelect) return;
   for (const option of qualitySelect.options) {
-    option.textContent = UI.formatQualityOptionLabel(model, option.value);
+    option.textContent = UI.formatQualityOptionLabel(model, option.value, modelCatalog);
   }
 }
 
@@ -801,6 +802,7 @@ function setGatewayError(message) {
 async function initApp() {
   loadCustomPresets();
   isConfigLoaded = false;
+  modelCatalog = [];
   syncAdvancedDrawerUI();
   const initBanner = document.getElementById("initErrorBanner");
   initBanner.hidden = true;
@@ -809,6 +811,7 @@ async function initApp() {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const config = await response.json();
     builtInPresets = config.presets || [];
+    modelCatalog = Array.isArray(config.models) ? config.models : [];
     factoryDefaults = normalizeSettingsFromApi(config.factory_defaults, factoryDefaults);
     globalDefaults = normalizeSettingsFromApi(config.global_defaults, factoryDefaults);
     isConfigLoaded = true;
@@ -1163,8 +1166,13 @@ function syncToolbarUI() {
   const nextChargeCount = runnableCount > 0 ? runnableCount : total;
 
   const settings = readAdvancedSettings();
-  const estUsd = UI.estimateBatchCostUsd(nextChargeCount, settings.model, settings.quality);
-  const estHtml = nextChargeCount > 0
+  const estUsd = UI.estimateBatchCostUsd(
+    nextChargeCount,
+    settings.model,
+    settings.quality,
+    modelCatalog
+  );
+  const estHtml = nextChargeCount > 0 && estUsd !== null
     ? `<span class="estimate-pill" title="按所选模型与画质估算">预计约 ${formatUsd(estUsd, 2)}（${nextChargeCount} 张）</span>`
     : "";
 
@@ -1387,12 +1395,18 @@ async function startOrStopBatch() {
   let targets = queueItems.filter((item) => item.status === "pending" || item.status === "error");
   if (targets.length === 0 && queueItems.length > 0) {
     const settings = readAdvancedSettings();
-    const est = UI.estimateBatchCostUsd(queueItems.length, settings.model, settings.quality);
+    const est = UI.estimateBatchCostUsd(
+      queueItems.length,
+      settings.model,
+      settings.quality,
+      modelCatalog
+    );
     const active = getActivePreset();
+    const costSegment = est !== null ? `预计费用：约 ${formatUsd(est, 2)} · ` : "";
     const confirmed = await openAppDialog({
       title: `重新生成全部 ${queueItems.length} 张？`,
       message: "将按当前提示词与参数重新调用生图接口并产生费用。",
-      detail: `预计费用：约 ${formatUsd(est, 2)} · 场景：${active ? active.name : "自定义"} · ${settings.quality} / ${UI.formatExportSizeLabel(settings.exportSize)}`,
+      detail: `${costSegment}场景：${active ? active.name : "自定义"} · ${settings.quality} / ${UI.formatExportSizeLabel(settings.exportSize)}`,
       confirmLabel: "开始重新生成",
     });
     if (!confirmed) return;
