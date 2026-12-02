@@ -200,3 +200,25 @@ def test_generate_persists_and_returns_clean_export_filename(
         (tmp_path / f"{body['id']}.json").read_text(encoding="utf-8")
     )
     assert persisted["export_filename"] == "SKU-42_white.png"
+
+
+def test_output_download_and_zip_reject_hidden_and_traversal_paths(
+    tmp_path: Path,
+    make_client: Callable[[BalanceConfig | None], TestClient],
+    auth_headers: dict[str, str],
+) -> None:
+    (tmp_path / ".secret.png").write_bytes(b"hidden")
+    (tmp_path / "nested").mkdir()
+    (tmp_path / "nested" / "sub.png").write_bytes(b"sub")
+
+    client = make_client(None)
+
+    hidden_resp = client.get("/api/outputs/.secret.png", headers=auth_headers)
+    assert hidden_resp.status_code == 404
+
+    zip_resp = client.post(
+        "/api/download-zip",
+        json={"filenames": ["../secret.png", ".secret.png", "nested/sub.png"]},
+        headers=auth_headers,
+    )
+    assert zip_resp.status_code == 404

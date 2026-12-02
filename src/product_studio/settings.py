@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import json
-import os
 import threading
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from product_studio.storage import atomic_write_json
 
 ModelId = Literal[
     "gpt-image-2.5-sunburst",
@@ -76,12 +77,4 @@ class SettingsStore:
         return AdvancedSettings.model_validate(merged)
 
     def _write_unlocked(self, settings: AdvancedSettings) -> None:
-        self._settings_dir.mkdir(parents=True, exist_ok=True)
-        temp_path = self._file_path.with_name(
-            f"{self._file_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
-        temp_path.write_text(
-            json.dumps(settings.model_dump(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(temp_path, self._file_path)
+        atomic_write_json(self._file_path, settings.model_dump())

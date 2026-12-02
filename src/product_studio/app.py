@@ -2,13 +2,10 @@ import asyncio
 import base64
 import binascii
 import io
-import json
 import os
-import re
 import secrets
 import time
 import uuid
-import zipfile
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,7 +39,6 @@ from product_studio.balance import (
     BalanceLedger,
     calculate_generation_cost,
     compute_key_fingerprint,
-    resolve_record_cost,
 )
 from product_studio.postprocess import postprocess_product_image
 from product_studio.settings import (
@@ -51,6 +47,7 @@ from product_studio.settings import (
     ModelId,
     SettingsStore,
 )
+from product_studio.storage import ProductImageStore
 from product_studio.upstream_gate import (
     GateQueueTimeoutError,
     UpstreamGate,
@@ -70,39 +67,6 @@ PREVIEW_JPEG_QUALITY = 85
 
 pillow_heif.register_heif_opener()
 _SRGB_PROFILE = ImageCms.createProfile("sRGB")
-
-INTERNAL_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{12}_(.+)$", re.IGNORECASE)
-
-
-def derive_export_filename(stored_filename: str) -> str:
-    safe_name = Path(stored_filename).name
-    if not safe_name:
-        return "product_white.png"
-    matched = INTERNAL_ID_PREFIX_RE.match(safe_name)
-    if matched:
-        return matched.group(1)
-    return safe_name
-
-
-def allocate_unique_export_filename(
-    desired_name: str,
-    used_lower_names: set[str],
-) -> str:
-    safe_name = Path(desired_name).name or "product_white.png"
-    if safe_name.lower() not in used_lower_names:
-        used_lower_names.add(safe_name.lower())
-        return safe_name
-
-    parsed = Path(safe_name)
-    stem = parsed.stem
-    suffix = parsed.suffix
-    counter = 2
-    while True:
-        candidate = f"{stem}_{counter}{suffix}"
-        if candidate.lower() not in used_lower_names:
-            used_lower_names.add(candidate.lower())
-            return candidate
-        counter += 1
 
 
 PRESETS = [
@@ -171,6 +135,10 @@ def resolve_output_dir(output_dir: Path | None = None) -> Path:
 
 def get_output_dir(request: Request) -> Path:
     return cast(Path, request.app.state.output_dir)
+
+
+def get_image_store(request: Request) -> ProductImageStore:
+    return cast(ProductImageStore, request.app.state.image_store)
 
 
 def get_balance_ledger(request: Request) -> BalanceLedger:
@@ -441,7 +409,7 @@ async def preview_source_image(
 async def generate_image(
     file: Annotated[UploadFile, File()],
     prompt: Annotated[str, Form()],
-    output_dir: Annotated[Path, Depends(get_output_dir)],
+    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
     upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
     model: Annotated[ModelId, Form()] = "gpt-image-2.5-sunburst",
@@ -593,43 +561,24 @@ async def generate_image(
         raw_generated, export_size=export_size, export_format=export_format
     )
 
-    orig_stem = Path(file.filename or "product").stem[:40]
-    safe_stem = (
-        "".join(
-            ch if (ch.isalnum() or ch in ("-", "_", ".")) else "_" for ch in orig_stem
-        ).strip("_")
-        or "product"
-    )
-    saved_name = f"{item_id}_{safe_stem}_white.{ext}"
-    export_name = f"{safe_stem}_white.{ext}"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    saved_path = output_dir / saved_name
-    saved_path.write_bytes(final_bytes)
-
     elapsed = round(time.time() - started_at, 2)
     key_fingerprint = compute_key_fingerprint(api_key)
-
-    meta = {
-        "id": item_id,
-        "filename": saved_name,
-        "export_filename": export_name,
-        "orig_name": file.filename or "image.png",
-        "url": f"/api/outputs/{saved_name}",
-        "mime": mime_type,
-        "size_kb": round(len(final_bytes) / 1024, 1),
-        "output_size": final_dims,
-        "model": model,
-        "quality": quality,
-        "elapsed": elapsed,
-        "usage": charged_outcome.usage,
-        "cost_usd": charged_outcome.cost_usd,
-        "cost_source": charged_outcome.cost_source,
-        "key_fingerprint": key_fingerprint,
-        "preprocess": preprocess_report,
-        "created_at": charged_outcome.created_at,
-    }
-    (output_dir / f"{item_id}.json").write_text(
-        json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8"
+    meta = image_store.save_product_image(
+        item_id=item_id,
+        image_bytes=final_bytes,
+        ext=ext,
+        mime_type=mime_type,
+        output_size=final_dims,
+        orig_name=file.filename,
+        model=model,
+        quality=quality,
+        elapsed=elapsed,
+        usage=charged_outcome.usage,
+        cost_usd=charged_outcome.cost_usd,
+        cost_source=charged_outcome.cost_source,
+        key_fingerprint=key_fingerprint,
+        preprocess=preprocess_report,
+        created_at=charged_outcome.created_at,
     )
 
     return JSONResponse({**meta, "balance": charged_outcome.balance})
@@ -638,39 +587,20 @@ async def generate_image(
 @router.get("/api/outputs/{filename}")
 async def get_output_file(
     filename: str,
-    output_dir: Annotated[Path, Depends(get_output_dir)],
+    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
 ) -> FileResponse:
-    safe_name = Path(filename).name
-    target = output_dir / safe_name
-    if not target.exists() or not target.is_file():
+    resolved = image_store.resolve_output_file(filename)
+    if resolved is None:
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(target, filename=derive_export_filename(safe_name))
+    return FileResponse(resolved.path, filename=resolved.export_filename)
 
 
 @router.get("/api/history")
 async def list_history(
-    output_dir: Annotated[Path, Depends(get_output_dir)],
+    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
     limit: int = 40,
 ) -> JSONResponse:
-    records: list[dict[str, Any]] = []
-    for meta_file in output_dir.glob("*.json"):
-        try:
-            record = json.loads(meta_file.read_text(encoding="utf-8"))
-            img_path = output_dir / Path(record.get("filename", "")).name
-            if img_path.exists():
-                if "cost_usd" not in record:
-                    cost_usd, cost_source = resolve_record_cost(record)
-                    record["cost_usd"] = cost_usd
-                    record["cost_source"] = cost_source
-                if not record.get("export_filename"):
-                    record["export_filename"] = derive_export_filename(
-                        str(record.get("filename", ""))
-                    )
-                records.append(record)
-        except (OSError, ValueError, TypeError, AttributeError):
-            continue
-    records.sort(key=lambda item: item.get("created_at", 0), reverse=True)
-    return JSONResponse({"items": records[:limit]})
+    return JSONResponse({"items": image_store.list_history(limit=limit)})
 
 
 class ZipRequest(BaseModel):
@@ -680,30 +610,15 @@ class ZipRequest(BaseModel):
 @router.post("/api/download-zip")
 async def download_zip(
     body: ZipRequest,
-    output_dir: Annotated[Path, Depends(get_output_dir)],
+    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
 ) -> StreamingResponse:
     if not body.filenames:
         raise HTTPException(status_code=400, detail="没有可打包的文件")
 
-    zip_buffer = io.BytesIO()
-    added_count = 0
-    used_lower_names: set[str] = set()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for raw_name in body.filenames:
-            safe_name = Path(raw_name).name
-            file_path = output_dir / safe_name
-            if file_path.exists() and file_path.is_file():
-                export_name = allocate_unique_export_filename(
-                    derive_export_filename(safe_name),
-                    used_lower_names,
-                )
-                archive.write(file_path, arcname=export_name)
-                added_count += 1
-
-    if added_count == 0:
+    zip_buffer = image_store.build_zip_export(body.filenames)
+    if zip_buffer is None:
         raise HTTPException(status_code=404, detail="未找到对应的生成图片")
 
-    zip_buffer.seek(0)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     return StreamingResponse(
         zip_buffer,
@@ -717,6 +632,7 @@ async def download_zip(
 def create_app(
     *,
     output_dir: Path | None = None,
+    image_store: ProductImageStore | None = None,
     ledger: BalanceLedger | None = None,
     settings_store: SettingsStore | None = None,
     upstream_gate: UpstreamGate | None = None,
@@ -726,8 +642,15 @@ def create_app(
         load_local_env()
 
     resolved_output_dir = resolve_output_dir(output_dir)
+    resolved_image_store = (
+        image_store
+        if image_store is not None
+        else ProductImageStore(resolved_output_dir)
+    )
     resolved_ledger = (
-        ledger if ledger is not None else BalanceLedger(resolved_output_dir)
+        ledger
+        if ledger is not None
+        else BalanceLedger(resolved_output_dir, image_store=resolved_image_store)
     )
     resolved_settings_store = (
         settings_store
@@ -742,6 +665,7 @@ def create_app(
 
     app = FastAPI(title="速卖通白底主图批量工作室")
     app.state.output_dir = resolved_output_dir
+    app.state.image_store = resolved_image_store
     app.state.balance_ledger = resolved_ledger
     app.state.settings_store = resolved_settings_store
     app.state.upstream_gate = resolved_upstream_gate
