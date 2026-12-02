@@ -712,6 +712,9 @@ def test_static_ui_logic_is_served(
     response = ui_client.get("/static/ui_logic.js", headers=auth_headers)
     assert response.status_code == 200
     assert "computeToolbarState" in response.text
+    overlay_response = ui_client.get("/static/overlay_stack.js", headers=auth_headers)
+    assert overlay_response.status_code == 200
+    assert "createOverlayStack" in overlay_response.text
 
 
 def test_svg_favicon_is_linked_and_served(
@@ -923,7 +926,7 @@ def test_responsive_css_and_js_ergonomics(
 
 
 def test_user_facing_static_copy_avoids_deprecated_glossary_synonyms() -> None:
-    for filename in ("index.html", "studio.js", "ui_logic.js"):
+    for filename in ("index.html", "studio.js", "ui_logic.js", "overlay_stack.js"):
         content = (STATIC_DIR / filename).read_text(encoding="utf-8")
         assert "模板" not in content, (
             f"{filename} should use '场景预设' (Scene Preset) instead of '模板'"
@@ -952,7 +955,7 @@ def test_inline_script_has_valid_javascript_syntax(
 
 @pytest.mark.node
 def test_static_javascript_files_have_valid_syntax() -> None:
-    for filename in ("ui_logic.js", "studio.js"):
+    for filename in ("ui_logic.js", "overlay_stack.js", "studio.js"):
         script_path = STATIC_DIR / filename
         completed = subprocess.run(
             ["node", "--check", str(script_path)],
