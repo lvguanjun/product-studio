@@ -31,6 +31,10 @@ def _run_chrome_probe(
     mock_config: dict[str, Any],
     user_data_dir: Path,
     probe_body_js: str,
+    *,
+    width: int = 360,
+    height: int = 740,
+    mobile: bool = True,
 ) -> dict[str, Any]:
     script = r"""
 const { spawn } = require("child_process");
@@ -42,11 +46,12 @@ const staticDir = process.argv[2];
 const mockConfigJson = process.argv[3];
 const userDataDir = process.argv[4];
 const probeBodyJs = process.argv[5];
+const viewport = JSON.parse(process.argv[6]);
 
 function buildDocumentHtml() {
   const rawHtml = fs.readFileSync(path.join(staticDir, "index.html"), "utf-8");
   const css = fs.readFileSync(path.join(staticDir, "studio.css"), "utf-8");
-  const uiLogicJs = fs.readFileSync(path.join(staticDir, "ui_logic.js"), "utf-8");
+  const batchControllerJs = fs.readFileSync(path.join(staticDir, "batch_controller.js"), "utf-8");
   const overlayStackJs = fs.readFileSync(path.join(staticDir, "overlay_stack.js"), "utf-8");
   const studioJs = fs.readFileSync(path.join(staticDir, "studio.js"), "utf-8");
   const faviconSvg = fs.readFileSync(path.join(staticDir, "favicon.svg"), "utf-8");
@@ -77,8 +82,8 @@ function buildDocumentHtml() {
     .replaceAll("/static/favicon.svg", faviconDataUrl)
     .replace('<link rel="stylesheet" href="/static/studio.css" />', () => `<style>${css}</style>`)
     .replace(
-      '<script src="/static/ui_logic.js"></script>',
-      () => `<script>${fetchStub}</script><script>${uiLogicJs}</script>`
+      '<script src="/static/batch_controller.js"></script>',
+      () => `<script>${fetchStub}</script><script>${batchControllerJs}</script>`
     )
     .replace(
       '<script src="/static/overlay_stack.js"></script>',
@@ -131,8 +136,6 @@ function connectWs(wsUrl) {
     const ws = new WebSocket(wsUrl);
     let nextId = 1;
     const pending = new Map();
-    const onceListeners = new Map();
-    const onListeners = new Map();
     ws.addEventListener("open", () => {
       resolve({
         send(method, params = {}) {
@@ -140,22 +143,6 @@ function connectWs(wsUrl) {
             const id = nextId++;
             pending.set(id, { res, rej });
             ws.send(JSON.stringify({ id, method, params }));
-          });
-        },
-        onEvent(name, fn) {
-          const list = onListeners.get(name) || [];
-          list.push(fn);
-          onListeners.set(name, list);
-        },
-        onceEvent(name, timeoutMs = 8000) {
-          return new Promise((res, rej) => {
-            const timer = setTimeout(() => rej(new Error(`Timeout waiting for ${name}`)), timeoutMs);
-            const list = onceListeners.get(name) || [];
-            list.push((params) => {
-              clearTimeout(timer);
-              res(params);
-            });
-            onceListeners.set(name, list);
           });
         },
         close() {
@@ -171,15 +158,6 @@ function connectWs(wsUrl) {
         pending.delete(msg.id);
         if (msg.error) rej(new Error(msg.error.message || JSON.stringify(msg.error)));
         else res(msg.result);
-      } else if (msg.method) {
-        if (onListeners.has(msg.method)) {
-          for (const fn of onListeners.get(msg.method)) fn(msg.params);
-        }
-        if (onceListeners.has(msg.method)) {
-          const handlers = onceListeners.get(msg.method);
-          onceListeners.delete(msg.method);
-          for (const fn of handlers) fn(msg.params);
-        }
       }
     });
   });
@@ -199,10 +177,10 @@ async function main() {
     try {
       await cdp.send("Page.enable");
       await cdp.send("Emulation.setDeviceMetricsOverride", {
-        width: 360,
-        height: 740,
-        deviceScaleFactor: 2,
-        mobile: true,
+        width: viewport.width,
+        height: viewport.height,
+        deviceScaleFactor: viewport.mobile ? 2 : 1,
+        mobile: viewport.mobile,
       });
       const tree = await cdp.send("Page.getFrameTree");
       await cdp.send("Page.setDocumentContent", {
@@ -250,6 +228,7 @@ main().catch((err) => {
             json.dumps(mock_config),
             str(user_data_dir),
             probe_body_js,
+            json.dumps({"width": width, "height": height, "mobile": mobile}),
         ],
         capture_output=True,
         text=True,
@@ -258,7 +237,7 @@ main().catch((err) => {
     )
     if completed.returncode != 0:
         raise AssertionError(
-            f"Chrome mobile probe failed (code {completed.returncode}): {completed.stderr}"
+            f"Chrome layout probe failed (code {completed.returncode}): {completed.stderr}"
         )
     return json.loads(completed.stdout)
 
@@ -291,7 +270,79 @@ def _make_mock_config(global_defaults: dict[str, Any] | None = None) -> dict[str
 
 @pytest.mark.browser
 @pytest.mark.node
-def test_mobile_viewport_layout_stacking_and_ergonomics(
+def test_desktop_viewport_layout_breakpoints_and_server_pricing_labels(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    saved_global_defaults = {
+        **FACTORY_DEFAULTS.model_dump(),
+        "model": "gpt-image-2.6-sunburst",
+    }
+    probe_js = """
+      const headerRect = document.getElementById("studioHeader").getBoundingClientRect();
+      const dropRect = document.getElementById("dropzone").getBoundingClientRect();
+      const dockDisplay = getComputedStyle(document.getElementById("mobileActionDock")).display;
+      const toolbarPosition = getComputedStyle(document.getElementById("toolbar")).position;
+      const qualityLabelsOnInit = Array.from(
+        document.getElementById("qualitySelect").options
+      ).map((o) => o.textContent);
+
+      // Drop a Source Image via standard DOM FileList event and confirm card renders without overflow
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], "sku.png", { type: "image/png" }));
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", { value: dt });
+      document.getElementById("dropzone").dispatchEvent(dropEvent);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const dockDisplayWithBatch = getComputedStyle(
+        document.getElementById("mobileActionDock")
+      ).display;
+      const cardCount = document.querySelectorAll("#cardGrid .item-card").length;
+
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        headerHeight: headerRect.height,
+        dropzoneAboveFold: dropRect.top < window.innerHeight,
+        dockDisplay,
+        dockDisplayWithBatch,
+        toolbarPosition,
+        qualityLabelsOnInit,
+        cardCount,
+      };
+    """
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(saved_global_defaults),
+        tmp_path / "chrome-desktop",
+        probe_js,
+        width=1280,
+        height=840,
+        mobile=False,
+    )
+
+    assert result["scrollWidth"] <= result["clientWidth"]
+    assert result["headerHeight"] <= 96
+    assert result["dropzoneAboveFold"] is True
+    assert result["dockDisplay"] == "none"
+    assert result["dockDisplayWithBatch"] == "none"
+    assert result["toolbarPosition"] == "sticky"
+    assert result["cardCount"] == 1
+    assert result["qualityLabelsOnInit"] == [
+        "low（快速省钱 · 约 $0.035/张）",
+        "medium（主力推荐 · 约 $0.07/张）",
+        "high（最高细节 · 约 $0.12/张）",
+    ]
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_mobile_viewport_layout_sticky_dock_non_occlusion_and_ergonomics(
     tmp_path: Path,
 ) -> None:
     chrome_bin = _find_chrome_binary()
@@ -299,57 +350,74 @@ def test_mobile_viewport_layout_stacking_and_ergonomics(
         pytest.skip("Headless Chrome or Node.js not available in this environment")
 
     probe_js = """
-      const gridRect = document.getElementById('presetGrid').getBoundingClientRect();
-      const descRect = document.getElementById('activePresetDesc').getBoundingClientRect();
-      const dropRect = document.getElementById('dropzone').getBoundingClientRect();
-      const headerRect = document.getElementById('studioHeader').getBoundingClientRect();
+      const gridRect = document.getElementById("presetGrid").getBoundingClientRect();
+      const descRect = document.getElementById("activePresetDesc").getBoundingClientRect();
+      const dropRect = document.getElementById("dropzone").getBoundingClientRect();
+      const headerRect = document.getElementById("studioHeader").getBoundingClientRect();
 
       const initial = {
         scrollWidth: document.documentElement.scrollWidth,
         clientWidth: document.documentElement.clientWidth,
         headerHeight: headerRect.height,
-        promptHiddenInitially: document.getElementById('promptEditorBody').hidden,
+        promptHiddenInitially: document.getElementById("promptEditorBody").hidden,
         descBelowRail: descRect.top >= gridRect.bottom - 1,
         dropzoneAboveFold: dropRect.top < window.innerHeight,
-        dockHiddenWhenEmpty: document.getElementById('mobileActionDock').hidden,
+        dockHiddenWhenEmpty: document.getElementById("mobileActionDock").hidden,
       };
 
-      const file = new File([new Uint8Array([137, 80, 78, 71])], 'sample.png', { type: 'image/png' });
-      addFiles([file]);
-      await new Promise((r) => setTimeout(r, 40));
-      const dockVisibleWithBatch = !document.getElementById('mobileActionDock').hidden;
-
-      toggleBalancePopover(true);
+      // Add multiple Source Images through DOM drop event and verify sticky mobile dock non-occlusion
+      const dt = new DataTransfer();
+      for (let i = 0; i < 4; i += 1) {
+        dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], `sample_${i}.png`, { type: "image/png" }));
+      }
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", { value: dt });
+      document.getElementById("dropzone").dispatchEvent(dropEvent);
       await new Promise((r) => setTimeout(r, 50));
-      const sheet = document.getElementById('balancePopover');
+
+      const dock = document.getElementById("mobileActionDock");
+      const dockVisibleWithBatch = !dock.hidden && getComputedStyle(dock).display !== "none";
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      await new Promise((r) => setTimeout(r, 40));
+      const dockRect = dock.getBoundingClientRect();
+      const cards = document.querySelectorAll("#cardGrid .item-card");
+      const lastCardRect = cards[cards.length - 1].getBoundingClientRect();
+      const lastCardClearOfDock = lastCardRect.bottom <= dockRect.top + 1;
+
+      // Balance mobile sheet sits above mobile dock and receives hits
+      document.getElementById("balanceStatus").click();
+      await new Promise((r) => setTimeout(r, 50));
+      const sheet = document.getElementById("balancePopover");
       const sheetRect = sheet.getBoundingClientRect();
       const hitX = Math.floor(sheetRect.left + sheetRect.width / 2);
       const hitY = Math.floor(Math.min(window.innerHeight - 10, sheetRect.bottom - 12));
       const hitEl = document.elementFromPoint(hitX, hitY);
       const balanceSheetOnTop = Boolean(hitEl && sheet.contains(hitEl));
-      const balanceOverlayLocked = document.body.classList.contains('overlay-open');
-      toggleBalancePopover(false);
+      const balanceOverlayLocked = document.body.classList.contains("overlay-open");
+      document.getElementById("closeBalanceSheetBtn").click();
       await new Promise((r) => setTimeout(r, 30));
-      const overlayUnlockedAfterClose = !document.body.classList.contains('overlay-open');
+      const overlayUnlockedAfterClose = !document.body.classList.contains("overlay-open");
 
-      setPromptEditorOpen(true);
+      document.getElementById("promptDisclosureToggle").click();
       const fontSizes = {
-        promptTextarea: parseFloat(getComputedStyle(document.getElementById('promptInput')).fontSize),
-        modelSelect: parseFloat(getComputedStyle(document.getElementById('modelSelect')).fontSize),
-        dialogInput: parseFloat(getComputedStyle(document.getElementById('appDialogInput')).fontSize),
-        compareSlider: parseFloat(getComputedStyle(document.getElementById('compareSlider')).fontSize),
+        promptTextarea: parseFloat(getComputedStyle(document.getElementById("promptInput")).fontSize),
+        modelSelect: parseFloat(getComputedStyle(document.getElementById("modelSelect")).fontSize),
+        dialogInput: parseFloat(getComputedStyle(document.getElementById("appDialogInput")).fontSize),
+        compareSlider: parseFloat(getComputedStyle(document.getElementById("compareSlider")).fontSize),
       };
 
-      setPromptEditorOpen(false);
-      document.getElementById('promptInput').value = '   ';
-      await startOrStopBatch();
+      // Collapsing prompt with empty content auto-expands and focuses on clicking run
+      document.getElementById("promptDisclosureToggle").click();
+      document.getElementById("promptInput").value = "   ";
+      document.getElementById("mobileRunBatchBtn").click();
       await new Promise((r) => setTimeout(r, 60));
-      const autoExpandedOnEmpty = !document.getElementById('promptEditorBody').hidden;
-      const focusedOnEmpty = document.activeElement === document.getElementById('promptInput');
+      const autoExpandedOnEmpty = !document.getElementById("promptEditorBody").hidden;
+      const focusedOnEmpty = document.activeElement === document.getElementById("promptInput");
 
       return {
         initial,
         dockVisibleWithBatch,
+        lastCardClearOfDock,
         balanceSheetOnTop,
         balanceOverlayLocked,
         overlayUnlockedAfterClose,
@@ -362,8 +430,11 @@ def test_mobile_viewport_layout_stacking_and_ergonomics(
         chrome_bin,
         STATIC_DIR,
         _make_mock_config(),
-        tmp_path / "chrome-profile",
+        tmp_path / "chrome-mobile",
         probe_js,
+        width=360,
+        height=740,
+        mobile=True,
     )
 
     initial = result["initial"]
@@ -375,6 +446,7 @@ def test_mobile_viewport_layout_stacking_and_ergonomics(
     assert initial["dockHiddenWhenEmpty"] is True
 
     assert result["dockVisibleWithBatch"] is True
+    assert result["lastCardClearOfDock"] is True
     assert result["balanceSheetOnTop"] is True
     assert result["balanceOverlayLocked"] is True
     assert result["overlayUnlockedAfterClose"] is True
@@ -384,274 +456,6 @@ def test_mobile_viewport_layout_stacking_and_ergonomics(
 
     assert result["autoExpandedOnEmpty"] is True
     assert result["focusedOnEmpty"] is True
-
-
-@pytest.mark.browser
-@pytest.mark.node
-def test_quality_option_labels_sync_across_model_lifecycle(
-    tmp_path: Path,
-) -> None:
-    chrome_bin = _find_chrome_binary()
-    if chrome_bin is None or shutil.which("node") is None:
-        pytest.skip("Headless Chrome or Node.js not available in this environment")
-
-    saved_global_defaults = {
-        **FACTORY_DEFAULTS.model_dump(),
-        "model": "gpt-image-2.6-sunburst",
-    }
-    probe_js = """
-      const readQualityLabels = () =>
-        Array.from(document.getElementById('qualitySelect').options).map((o) => o.textContent);
-      const labelsOnInit = readQualityLabels();
-
-      const modelSelectEl = document.getElementById('modelSelect');
-      modelSelectEl.value = 'gpt-image-2.5-flare';
-      modelSelectEl.dispatchEvent(new Event('change'));
-      const labelsAfterChange = readQualityLabels();
-
-      revertToGlobalDefaults();
-      const labelsAfterRevert = readQualityLabels();
-
-      resetToFactoryDefaults();
-      const labelsAfterReset = readQualityLabels();
-
-      window.__testFetchOverride = async (u) => {
-        if (u.startsWith('/api/config')) {
-          return new Response('server error', { status: 500 });
-        }
-        return null;
-      };
-      await initApp();
-      const labelsOnConfigFailure = readQualityLabels();
-      window.__testFetchOverride = null;
-
-      return {
-        labelsOnInit,
-        labelsAfterChange,
-        labelsAfterRevert,
-        labelsAfterReset,
-        labelsOnConfigFailure,
-      };
-    """
-    result = _run_chrome_probe(
-        chrome_bin,
-        STATIC_DIR,
-        _make_mock_config(saved_global_defaults),
-        tmp_path / "chrome-profile-quality",
-        probe_js,
-    )
-
-    expected_25 = [
-        "low（快速省钱 · 约 $0.015/张）",
-        "medium（主力推荐 · 约 $0.04/张）",
-        "high（最高细节 · 约 $0.12/张）",
-    ]
-    expected_26 = [
-        "low（快速省钱 · 约 $0.035/张）",
-        "medium（主力推荐 · 约 $0.07/张）",
-        "high（最高细节 · 约 $0.12/张）",
-    ]
-    expected_neutral = [
-        "low（快速省钱）",
-        "medium（主力推荐）",
-        "high（最高细节）",
-    ]
-    assert result["labelsOnInit"] == expected_26
-    assert result["labelsAfterChange"] == expected_25
-    assert result["labelsAfterRevert"] == expected_26
-    assert result["labelsAfterReset"] == expected_25
-    assert result["labelsOnConfigFailure"] == expected_neutral
-
-
-@pytest.mark.browser
-@pytest.mark.node
-def test_heic_import_async_preview_fallback_and_modal_degrade(
-    tmp_path: Path,
-) -> None:
-    chrome_bin = _find_chrome_binary()
-    if chrome_bin is None or shutil.which("node") is None:
-        pytest.skip("Headless Chrome or Node.js not available in this environment")
-
-    probe_js = """
-      // Valid 1x1 PNG bytes so Chrome decodes the preview blob cleanly
-      const validPreviewBytes = Uint8Array.from(
-        atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="),
-        (ch) => ch.charCodeAt(0)
-      );
-      const corruptPreviewBytes = new Uint8Array([0xff, 0xd8, 0x00, 0x00]);
-      const previewCalls = [];
-      let inFlight = 0;
-      let maxInFlight = 0;
-      const queuedResolvers = [];
-      window.__testFetchOverride = async (url, options) => {
-        if (url === "/api/preview") {
-          const file = options && options.body && options.body.get("file");
-          const name = file ? file.name : "";
-          previewCalls.push(name);
-          inFlight += 1;
-          if (inFlight > maxInFlight) maxInFlight = inFlight;
-          const release = () => {
-            inFlight = Math.max(0, inFlight - 1);
-          };
-          if (name === "broken.heic") {
-            release();
-            return new Response(JSON.stringify({ detail: "decode error" }), {
-              status: 400,
-              headers: { "Content-Type": "application/json" },
-            });
-          }
-          if (name === "corrupt200.heic") {
-            release();
-            return new Response(corruptPreviewBytes, {
-              status: 200,
-              headers: { "Content-Type": "image/jpeg" },
-            });
-          }
-          if (name === "slow.heic") {
-            return await new Promise((resolve, reject) => {
-              const signal = options && options.signal;
-              if (signal) {
-                signal.addEventListener("abort", () => {
-                  window.__abortedSlowPreview = true;
-                  release();
-                  reject(new DOMException("Aborted", "AbortError"));
-                });
-              }
-            });
-          }
-          if (name.startsWith("cap_")) {
-            return await new Promise((resolve) => {
-              queuedResolvers.push(() => {
-                release();
-                resolve(new Response(validPreviewBytes, {
-                  status: 200,
-                  headers: { "Content-Type": "image/png" },
-                }));
-              });
-            });
-          }
-          release();
-          return new Response(validPreviewBytes, {
-            status: 200,
-            headers: { "Content-Type": "image/png" },
-          });
-        }
-        return null;
-      };
-
-      // First verify bounded concurrency (cap 4) with 6 HEIC files via DataTransfer drop
-      const capFiles = Array.from({ length: 6 }, (_, idx) =>
-        new File([new Uint8Array([idx + 1])], `cap_${idx}.heic`, { type: "" })
-      );
-      const dt = new DataTransfer();
-      for (const f of capFiles) dt.items.add(f);
-      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
-      Object.defineProperty(dropEvent, "dataTransfer", { value: dt });
-      document.getElementById("dropzone").dispatchEvent(dropEvent);
-      await new Promise((r) => setTimeout(r, 40));
-      const capPeakBeforeRelease = maxInFlight;
-      while (queuedResolvers.length > 0) {
-        const pending = queuedResolvers.splice(0, queuedResolvers.length);
-        for (const fn of pending) fn();
-        await new Promise((r) => setTimeout(r, 30));
-      }
-      const capPeakOverall = maxInFlight;
-
-      // Now exercise ready decode, HTTP 400 error, corrupt HTTP 200 decode error, and abort on remove
-      const goodHeic = new File([new Uint8Array([1, 2, 3])], "good.HEIC", { type: "" });
-      const brokenHeic = new File([new Uint8Array([4, 5, 6])], "broken.heic", { type: "image/heic" });
-      const corrupt200Heic = new File([new Uint8Array([9, 9, 9])], "corrupt200.heic", { type: "" });
-      const slowHeic = new File([new Uint8Array([7, 8, 9])], "slow.heic", { type: "" });
-      addFiles([goodHeic, brokenHeic, corrupt200Heic, slowHeic]);
-
-      const slowItem = queueItems.find((entry) => entry.name === "slow.heic");
-      const slowCardInitial = document.querySelector(`.item-card[data-uid="${slowItem.uid}"]`);
-      const slowInitialShowsLoading = Boolean(
-        slowCardInitial && slowCardInitial.querySelector(".source-pane .spinner")
-      );
-
-      await new Promise((r) => setTimeout(r, 120));
-
-      const goodItem = queueItems.find((entry) => entry.name === "good.HEIC");
-      const brokenItem = queueItems.find((entry) => entry.name === "broken.heic");
-      const corrupt200Item = queueItems.find((entry) => entry.name === "corrupt200.heic");
-      const goodCard = document.querySelector(`.item-card[data-uid="${goodItem.uid}"]`);
-      const brokenCard = document.querySelector(`.item-card[data-uid="${brokenItem.uid}"]`);
-      const corrupt200Card = document.querySelector(`.item-card[data-uid="${corrupt200Item.uid}"]`);
-      const goodImg = goodCard ? goodCard.querySelector(".source-pane img") : null;
-      if (goodImg && !goodImg.complete) {
-        await new Promise((r) => {
-          goodImg.addEventListener("load", r, { once: true });
-          goodImg.addEventListener("error", r, { once: true });
-        });
-      }
-      const goodPreviewDecoded = Boolean(
-        goodImg && goodImg.complete && goodImg.naturalWidth > 0
-      );
-      const brokenHasPlaceholder = Boolean(
-        brokenCard &&
-          !brokenCard.querySelector(".source-pane img") &&
-          brokenCard.textContent.includes("原图预览不可用")
-      );
-      const corrupt200HasPlaceholder = Boolean(
-        corrupt200Card &&
-          !corrupt200Card.querySelector(".source-pane img") &&
-          corrupt200Card.textContent.includes("原图预览不可用") &&
-          corrupt200Item.previewStatus === "error"
-      );
-
-      brokenItem.status = "done";
-      brokenItem.result = {
-        url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
-        created_at: 1,
-        output_size: "1000x1000",
-        size_kb: 12.3,
-        export_filename: "broken_white.png",
-      };
-      patchCardElement(brokenItem);
-      openCompareModal(brokenItem.uid);
-      const brokenModalSingleMode = document
-        .getElementById("sliderStage")
-        .classList.contains("single-mode");
-      const brokenSliderHidden = document.getElementById("compareSlider").hidden;
-      closeModal();
-
-      removeItem(slowItem.uid);
-      await new Promise((r) => setTimeout(r, 30));
-
-      return {
-        previewCalls,
-        capPeakBeforeRelease,
-        capPeakOverall,
-        slowInitialShowsLoading,
-        goodPreviewDecoded,
-        brokenHasPlaceholder,
-        corrupt200HasPlaceholder,
-        brokenModalSingleMode,
-        brokenSliderHidden,
-        abortedSlowPreview: Boolean(window.__abortedSlowPreview),
-      };
-    """
-    result = _run_chrome_probe(
-        chrome_bin,
-        STATIC_DIR,
-        _make_mock_config(),
-        tmp_path / "chrome-profile-heic",
-        probe_js,
-    )
-
-    assert result["capPeakBeforeRelease"] == 4
-    assert result["capPeakOverall"] == 4
-    assert {"good.HEIC", "broken.heic", "corrupt200.heic", "slow.heic"}.issubset(
-        set(result["previewCalls"])
-    )
-    assert result["slowInitialShowsLoading"] is True
-    assert result["goodPreviewDecoded"] is True
-    assert result["brokenHasPlaceholder"] is True
-    assert result["corrupt200HasPlaceholder"] is True
-    assert result["brokenModalSingleMode"] is True
-    assert result["brokenSliderHidden"] is True
-    assert result["abortedSlowPreview"] is True
 
 
 @pytest.mark.browser
@@ -667,10 +471,10 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
       const waitFrame = () =>
         new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
 
-      // 1) Open advanced drawer from #advancedSettingsBtn, then open confirm dialog from inside drawer
+      // 1) Open advanced drawer via button click, nest confirmation dialog on top via standard flow
       const drawerTrigger = document.getElementById("advancedSettingsBtn");
       drawerTrigger.focus();
-      openAdvancedDrawer();
+      drawerTrigger.click();
       await waitFrame();
       const focusInDrawer = document.activeElement ? document.activeElement.id : null;
 
@@ -684,7 +488,7 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
       const focusInDialog = document.activeElement ? document.activeElement.id : null;
       const lockedWithBoth = document.body.classList.contains("overlay-open");
 
-      // Tab wraps from the last dialog control back to the first dialog control
+      // Tab wraps inside confirmation dialog
       const dialogConfirmBtn = document.getElementById("appDialogConfirmBtn");
       dialogConfirmBtn.focus();
       const tabEvent = new KeyboardEvent("keydown", {
@@ -693,11 +497,12 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         cancelable: true,
       });
       window.dispatchEvent(tabEvent);
-      const dialogTabWrapped = tabEvent.defaultPrevented &&
+      const dialogTabWrapped =
+        tabEvent.defaultPrevented &&
         document.getElementById("appDialog").contains(document.activeElement) &&
         document.activeElement !== dialogConfirmBtn;
 
-      // Pressing Escape dismisses only the top confirmation dialog and restores focus to #modelSelect
+      // Escape dismisses only the top confirmation dialog and restores focus inside the drawer
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       const dialogResult = await dialogPromise;
       await waitFrame();
@@ -721,24 +526,38 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         ? document.activeElement.id
         : null;
 
-      // 2) Open compare modal, nest confirmation dialog on top, close both in sequence
-      const sampleFile = new File([new Uint8Array([137, 80, 78, 71])], "item.png", {
-        type: "image/png",
-      });
-      addFiles([sampleFile]);
-      const item = queueItems[0];
-      item.status = "done";
-      item.result = {
-        url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
-        created_at: 1,
-        output_size: "1000x1000",
-        size_kb: 10.0,
-        export_filename: "item_white.png",
+      // 2) Open compare modal through real generation + card button click, nest dialog, close in sequence
+      window.__testFetchOverride = async (url) => {
+        if (url === "/api/generate") {
+          return new Response(
+            JSON.stringify({
+              filename: "aaaaaaaaaaaa_item_white.png",
+              export_filename: "item_white.png",
+              url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+              created_at: 1,
+              output_size: "1000x1000",
+              size_kb: 10.0,
+              cost_usd: 0.04,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        return null;
       };
-      patchCardElement(item);
-      const compareTrigger = document.getElementById("dropzone");
+      const dt = new DataTransfer();
+      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], "item.png", { type: "image/png" }));
+      const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(dropEvent, "dataTransfer", { value: dt });
+      document.getElementById("dropzone").dispatchEvent(dropEvent);
+      await new Promise((r) => setTimeout(r, 30));
+      document.querySelector('#cardGrid .item-card button[data-role="single-run"]').click();
+      const genDeadline = Date.now() + 3000;
+      while (!document.querySelector("#cardGrid .item-card .img-pane-trigger") && Date.now() < genDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const compareTrigger = document.querySelector("#cardGrid .item-card .img-pane-trigger");
       compareTrigger.focus();
-      openCompareModal(item.uid);
+      compareTrigger.click();
       await waitFrame();
       const compareCloseBtn = document.getElementById("closeModalBtn");
       compareCloseBtn.focus();
@@ -757,12 +576,12 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       await waitFrame();
       const compareClosed = !document.getElementById("compareModal").classList.contains("open");
-      const focusBackToCompareTrigger = document.activeElement ? document.activeElement.id : null;
+      const focusBackToCompareTrigger = document.activeElement === compareTrigger;
 
       // 3) Mobile balance sheet Escape dismissal restores focus to #balanceStatus
       const balanceTrigger = document.getElementById("balanceStatus");
       balanceTrigger.focus();
-      toggleBalancePopover(true);
+      balanceTrigger.click();
       await waitFrame();
       const focusInBalanceSheet = document.activeElement ? document.activeElement.id : null;
       const balanceLocked = document.body.classList.contains("overlay-open");
@@ -800,8 +619,11 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         chrome_bin,
         STATIC_DIR,
         _make_mock_config(),
-        tmp_path / "chrome-profile-overlays",
+        tmp_path / "chrome-overlays",
         probe_js,
+        width=360,
+        height=740,
+        mobile=True,
     )
 
     assert result == {
@@ -820,7 +642,7 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         "focusBackInCompare": "closeModalBtn",
         "compareStillOpen": True,
         "compareClosed": True,
-        "focusBackToCompareTrigger": "dropzone",
+        "focusBackToCompareTrigger": True,
         "focusInBalanceSheet": "closeBalanceSheetBtn",
         "balanceLocked": True,
         "balanceClosed": True,

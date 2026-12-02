@@ -94,9 +94,9 @@ def test_create_app_defaults_outputs_to_cwd_and_serves_packaged_static_assets(
     index_resp = client.get("/", headers=auth_headers)
     assert index_resp.status_code == 200
 
-    static_resp = client.get("/static/ui_logic.js", headers=auth_headers)
+    static_resp = client.get("/static/batch_controller.js", headers=auth_headers)
     assert static_resp.status_code == 200
-    assert "computeToolbarState" in static_resp.text
+    assert "createBatchController" in static_resp.text
 
 
 def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_image_store(

@@ -5,11 +5,11 @@ Judgement-call standards for review and UI changes. Tooling (`./scripts/check.sh
 ## Frontend Overlays & Stacking
 
 - Keep fixed overlays and mobile bottom sheets outside lower `z-index` sticky stacking contexts (such as `<header>`) or ensure their stacking level stays above fixed docks so underlying controls cannot paint over or intercept taps.
-- Modal drawers and mobile sheets must trap keyboard focus (`Tab` / `Shift+Tab`), close on `Escape`, and restore focus to the trigger element on close.
+- Route all modals, drawers, dialogs, and mobile sheets through `src/product_studio/static/overlay_stack.js` so focus trapping (`Tab` / `Shift+Tab`), top-of-stack `Escape` dismissal, per-overlay focus restoration, and body scroll locking stay centralized.
 
 ## Desktop / Mobile State & Layout Scope
 
-- Derive shared UI state in `src/product_studio/static/ui_logic.js` and sync paired desktop/mobile controls through shared helpers instead of duplicating DOM mutations.
+- Keep **Batch** state, settings validation, cost estimation, concurrency, preview queuing, and export orchestration in `src/product_studio/static/batch_controller.js`, and keep `src/product_studio/static/studio.js` a thin DOM adapter that renders controller snapshots and syncs paired desktop/mobile controls.
 - Scope mobile-only rearrangements inside responsive breakpoints so mobile changes do not unintentionally alter desktop layout unless desktop restructuring is explicitly requested.
 
 ## Domain Vocabulary
