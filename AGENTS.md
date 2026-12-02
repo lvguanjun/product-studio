@@ -18,4 +18,4 @@ Before committing or finishing a task, run `./scripts/check.sh` (mirrors CI: Ruf
 
 ### Coding standards & UI tests
 
-Read `CODING_STANDARDS.md` during code review or when editing `src/product_studio/static/` (pure logic lives in `ui_logic.js`; tests live in `tests/test_ui.py` and `tests/test_ui_browser.py`).
+Read `CODING_STANDARDS.md` during code review or when editing `src/product_studio/static/` (headless Batch logic lives in `batch_controller.js`, overlay management lives in `overlay_stack.js`, and `studio.js` is the thin DOM adapter; tests live in `tests/test_batch_controller.py`, `tests/test_overlay_stack.py`, `tests/test_ui.py`, and `tests/test_ui_browser.py`).
