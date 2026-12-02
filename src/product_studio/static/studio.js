@@ -2,6 +2,10 @@ const CUSTOM_PRESETS_KEY = "product_studio_custom_presets_v1";
 const INSPECT_STORAGE_KEY = "product_studio_inspect_v1";
 const BLANK_IMG = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 const UI = window.ProductStudioUI;
+const overlayStack = window.ProductStudioOverlayStack.createOverlayStack({
+  doc: document,
+  win: window,
+});
 const PREVIEW_CONCURRENCY = 4;
 
 const BUTTON_VARIANT_CLASS = {
@@ -50,11 +54,9 @@ let activeCompareUid = null;
 let activeCompareMode = "queue";
 let activeDialogResolver = null;
 let activeDialogMode = "confirm";
-let focusReturnEl = null;
 let pendingUndoAction = null;
 let elapsedTickTimer = null;
 let headerResizeObserver = null;
-let lockedScrollY = null;
 
 const MOBILE_MEDIA_QUERY = "(max-width: 768px)";
 
@@ -69,28 +71,7 @@ function isMobileViewport() {
 }
 
 function syncOverlayScrollLock() {
-  const drawerOpen = document.getElementById("advancedDrawerBackdrop").classList.contains("open");
-  const compareOpen = document.getElementById("compareModal").classList.contains("open");
-  const dialogOpen = document.getElementById("appDialog").classList.contains("open");
-  const balanceSheetOpen =
-    isMobileViewport() && !document.getElementById("balancePopover").hidden;
-  const shouldLock = drawerOpen || compareOpen || dialogOpen || balanceSheetOpen;
-  const isLocked = document.body.classList.contains("overlay-open");
-  if (shouldLock && !isLocked) {
-    lockedScrollY = window.scrollY || window.pageYOffset || 0;
-    document.body.style.top = `-${lockedScrollY}px`;
-    document.documentElement.classList.add("overlay-open");
-    document.body.classList.add("overlay-open");
-  } else if (!shouldLock && isLocked) {
-    document.documentElement.classList.remove("overlay-open");
-    document.body.classList.remove("overlay-open");
-    const restoreY = lockedScrollY;
-    lockedScrollY = null;
-    document.body.style.top = "";
-    if (typeof restoreY === "number") {
-      window.scrollTo(0, restoreY);
-    }
-  }
+  overlayStack.syncScrollLock();
 }
 
 function syncMobileDockVisibility() {
@@ -136,32 +117,8 @@ function formatResetTime(isoString, timezoneName) {
   }
 }
 
-function getFocusableElements(container) {
-  return Array.from(
-    container.querySelectorAll(
-      'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
-    )
-  ).filter((el) => !el.hidden && el.offsetParent !== null);
-}
-
-function trapDialogTab(event, container) {
-  if (event.key !== "Tab") return;
-  const focusables = getFocusableElements(container);
-  if (!focusables.length) return;
-  const first = focusables[0];
-  const last = focusables[focusables.length - 1];
-  if (event.shiftKey && document.activeElement === first) {
-    event.preventDefault();
-    last.focus();
-  } else if (!event.shiftKey && document.activeElement === last) {
-    event.preventDefault();
-    first.focus();
-  }
-}
-
 function openAppDialog({ title, message, detail = "", mode = "confirm", defaultValue = "", confirmLabel = "确认", confirmVariant = "primary" }) {
   return new Promise((resolve) => {
-    focusReturnEl = document.activeElement;
     activeDialogResolver = resolve;
     activeDialogMode = mode;
 
@@ -183,14 +140,26 @@ function openAppDialog({ title, message, detail = "", mode = "confirm", defaultV
 
     const dialog = document.getElementById("appDialog");
     dialog.classList.add("open");
-    syncOverlayScrollLock();
-    requestAnimationFrame(() => {
-      if (mode === "prompt") {
-        inputEl.focus();
-        inputEl.select();
-      } else {
-        confirmBtn.focus();
-      }
+    overlayStack.open({
+      id: "app-dialog",
+      container: dialog,
+      initialFocus: () => {
+        if (mode === "prompt") {
+          inputEl.focus();
+          inputEl.select();
+          return inputEl;
+        }
+        return confirmBtn;
+      },
+      onDismiss: () => resolveAppDialog(null),
+      onKeyDown: (event) => {
+        if (event.key === "Enter" && activeDialogMode === "prompt") {
+          event.preventDefault();
+          confirmAppDialog();
+          return true;
+        }
+        return false;
+      },
     });
   });
 }
@@ -212,13 +181,9 @@ function confirmAppDialog() {
 function resolveAppDialog(result) {
   const dialog = document.getElementById("appDialog");
   dialog.classList.remove("open");
-  syncOverlayScrollLock();
   const resolver = activeDialogResolver;
   activeDialogResolver = null;
-  if (focusReturnEl && typeof focusReturnEl.focus === "function") {
-    focusReturnEl.focus();
-    focusReturnEl = null;
-  }
+  overlayStack.close("app-dialog");
   if (resolver) resolver(result);
 }
 
@@ -394,17 +359,26 @@ function toggleBalancePopover(forceOpen) {
   pop.setAttribute("role", isMobileSheet ? "dialog" : "region");
   if (isMobileSheet) {
     pop.setAttribute("aria-modal", "true");
-    requestAnimationFrame(() => {
-      const closeBtn = document.getElementById("closeBalanceSheetBtn");
-      if (closeBtn) closeBtn.focus();
-    });
   } else {
     pop.removeAttribute("aria-modal");
-    if (wasOpen && !nextOpen && isMobileViewport()) {
-      btn.focus();
-    }
   }
-  syncOverlayScrollLock();
+  if (nextOpen) {
+    overlayStack.open({
+      id: "balance-sheet",
+      container: pop,
+      returnFocus: btn,
+      initialFocus: () =>
+        isMobileViewport() ? document.getElementById("closeBalanceSheetBtn") : null,
+      lockScroll: () => isMobileViewport(),
+      trapTab: () => isMobileViewport(),
+      restoreFocus: () => isMobileViewport(),
+      onDismiss: () => toggleBalancePopover(false),
+    });
+  } else if (wasOpen || overlayStack.has("balance-sheet")) {
+    overlayStack.close("balance-sheet");
+  } else {
+    syncOverlayScrollLock();
+  }
 }
 
 function updateBalanceUI(nextBalance, options = {}) {
@@ -769,22 +743,23 @@ async function saveAsGlobalDefaults() {
 }
 
 function openAdvancedDrawer() {
-  focusReturnEl = document.activeElement;
+  const returnFocus = document.activeElement;
   toggleBalancePopover(false);
   document.getElementById("advancedDrawerBackdrop").classList.add("open");
-  syncOverlayScrollLock();
-  requestAnimationFrame(() => document.getElementById("closeAdvancedBtn").focus());
+  overlayStack.open({
+    id: "advanced-drawer",
+    container: document.getElementById("advancedDrawer"),
+    returnFocus,
+    initialFocus: () => document.getElementById("closeAdvancedBtn"),
+    onDismiss: () => closeAdvancedDrawer(),
+  });
 }
 
 function closeAdvancedDrawer() {
   const backdrop = document.getElementById("advancedDrawerBackdrop");
   if (!backdrop.classList.contains("open")) return;
   backdrop.classList.remove("open");
-  syncOverlayScrollLock();
-  if (focusReturnEl && typeof focusReturnEl.focus === "function") {
-    focusReturnEl.focus();
-    focusReturnEl = null;
-  }
+  overlayStack.close("advanced-drawer");
 }
 
 function setGatewayError(message) {
@@ -1629,21 +1604,42 @@ function renderCompareModalForQueue(item) {
   nextBtn.disabled = idx >= list.length - 1;
 }
 
+function handleCompareModalKeyDown(event) {
+  if (event.key === "ArrowLeft" && document.activeElement !== document.getElementById("compareSlider")) {
+    event.preventDefault();
+    stepCompareModal(-1);
+    return true;
+  }
+  if (event.key === "ArrowRight" && document.activeElement !== document.getElementById("compareSlider")) {
+    event.preventDefault();
+    stepCompareModal(1);
+    return true;
+  }
+  return false;
+}
+
 function openCompareModal(uid) {
   const item = queueItems.find((entry) => entry.uid === uid);
   if (!item || !item.result) return;
-  focusReturnEl = document.activeElement;
+  const returnFocus = document.activeElement;
   toggleBalancePopover(false);
   renderCompareModalForQueue(item);
-  document.getElementById("compareModal").classList.add("open");
-  syncOverlayScrollLock();
-  requestAnimationFrame(() => document.getElementById("closeModalBtn").focus());
+  const modal = document.getElementById("compareModal");
+  modal.classList.add("open");
+  overlayStack.open({
+    id: "compare-modal",
+    container: modal,
+    returnFocus,
+    initialFocus: () => document.getElementById("closeModalBtn"),
+    onDismiss: () => closeModal(),
+    onKeyDown: handleCompareModalKeyDown,
+  });
 }
 
 function openHistoryPreviewModal(index) {
   const item = historyItems[index];
   if (!item) return;
-  focusReturnEl = document.activeElement;
+  const returnFocus = document.activeElement;
   toggleBalancePopover(false);
   activeCompareMode = "history";
   activeCompareUid = String(index);
@@ -1665,9 +1661,17 @@ function openHistoryPreviewModal(index) {
   prevBtn.disabled = index <= 0;
   nextBtn.disabled = index >= historyItems.length - 1;
 
-  document.getElementById("compareModal").classList.add("open");
-  syncOverlayScrollLock();
-  requestAnimationFrame(() => document.getElementById("closeModalBtn").focus());
+  const modal = document.getElementById("compareModal");
+  const isAlreadyOpen = modal.classList.contains("open");
+  modal.classList.add("open");
+  overlayStack.open({
+    id: "compare-modal",
+    container: modal,
+    ...(isAlreadyOpen ? {} : { returnFocus }),
+    initialFocus: () => document.getElementById("closeModalBtn"),
+    onDismiss: () => closeModal(),
+    onKeyDown: handleCompareModalKeyDown,
+  });
 }
 
 function stepCompareModal(delta) {
@@ -1695,11 +1699,7 @@ function closeModal() {
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
   activeCompareUid = null;
-  syncOverlayScrollLock();
-  if (focusReturnEl && typeof focusReturnEl.focus === "function") {
-    focusReturnEl.focus();
-    focusReturnEl = null;
-  }
+  overlayStack.close("compare-modal");
 }
 
 function switchTab(tab) {
@@ -1855,38 +1855,8 @@ function bindStudioEvents() {
   });
 
   window.addEventListener("keydown", (event) => {
-    const appDialog = document.getElementById("appDialog");
-    const compareModal = document.getElementById("compareModal");
-    const advancedBackdrop = document.getElementById("advancedDrawerBackdrop");
-
-    if (appDialog.classList.contains("open")) {
-      if (event.key === "Escape") return resolveAppDialog(null);
-      if (event.key === "Enter" && activeDialogMode === "prompt") {
-        event.preventDefault();
-        return confirmAppDialog();
-      }
-      return trapDialogTab(event, appDialog);
-    }
-    if (compareModal.classList.contains("open")) {
-      if (event.key === "Escape") return closeModal();
-      if (event.key === "ArrowLeft" && document.activeElement !== document.getElementById("compareSlider")) {
-        event.preventDefault();
-        return stepCompareModal(-1);
-      }
-      if (event.key === "ArrowRight" && document.activeElement !== document.getElementById("compareSlider")) {
-        event.preventDefault();
-        return stepCompareModal(1);
-      }
-      return trapDialogTab(event, compareModal);
-    }
-    if (advancedBackdrop.classList.contains("open")) {
-      if (event.key === "Escape") return closeAdvancedDrawer();
-      return trapDialogTab(event, document.getElementById("advancedDrawer"));
-    }
-    const balancePopover = document.getElementById("balancePopover");
-    if (balancePopover && !balancePopover.hidden && isMobileViewport()) {
-      if (event.key === "Escape") return toggleBalancePopover(false);
-      return trapDialogTab(event, balancePopover);
+    if (overlayStack.handleKeyDown(event)) {
+      return;
     }
     if (event.key === "Escape") {
       toggleBalancePopover(false);
