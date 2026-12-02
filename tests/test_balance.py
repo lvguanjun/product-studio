@@ -6,15 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from product_studio.app import MODELS
 from product_studio.balance import (
-    MODEL_PRICING,
     BalanceConfig,
     BalanceLedger,
     calculate_generation_cost,
     compute_key_fingerprint,
     load_balance_config_from_env,
 )
+from product_studio.catalog import MODEL_CATALOG
 
 
 def test_sunburst_uses_token_details_pricing() -> None:
@@ -62,8 +61,17 @@ def test_missing_usage_or_unknown_model_falls_back_to_0_04() -> None:
         assert cost_unknown == pytest.approx(0.04, abs=1e-6)
 
 
-def test_every_configured_app_model_has_explicit_pricing() -> None:
-    assert set(MODEL_PRICING.keys()) == {model_info["id"] for model_info in MODELS}
+def test_every_catalog_model_calculates_usage_based_cost() -> None:
+    usage = {
+        "input_tokens": 1000,
+        "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
+        "output_tokens": 500,
+        "output_tokens_details": {"image_tokens": 500, "text_tokens": 0},
+    }
+    for spec in MODEL_CATALOG:
+        cost_usd, source = calculate_generation_cost(spec.id, usage)
+        assert source == "usage"
+        assert cost_usd > 0
 
 
 def test_status_transitions_ok_warn_disabled_and_persists_charges(

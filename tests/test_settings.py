@@ -30,10 +30,26 @@ def test_config_exposes_factory_and_global_defaults_without_persisted_file(
     assert data["global_defaults"] == expected_factory
     assert not (tmp_path / ".settings").exists()
     assert data["models"] == [
-        {"id": "gpt-image-2.5-sunburst", "label": "gpt-image-2.5-sunburst（默认推荐）"},
-        {"id": "gpt-image-2.5-flare", "label": "gpt-image-2.5-flare（快速）"},
-        {"id": "gpt-image-2.6-sunburst", "label": "gpt-image-2.6-sunburst（精细编辑）"},
-        {"id": "gpt-image-2.6-flare", "label": "gpt-image-2.6-flare（快速迭代）"},
+        {
+            "id": "gpt-image-2.5-sunburst",
+            "label": "gpt-image-2.5-sunburst（默认推荐）",
+            "unit_estimates_usd": {"low": 0.015, "medium": 0.04, "high": 0.12},
+        },
+        {
+            "id": "gpt-image-2.5-flare",
+            "label": "gpt-image-2.5-flare（快速）",
+            "unit_estimates_usd": {"low": 0.015, "medium": 0.04, "high": 0.12},
+        },
+        {
+            "id": "gpt-image-2.6-sunburst",
+            "label": "gpt-image-2.6-sunburst（精细编辑）",
+            "unit_estimates_usd": {"low": 0.035, "medium": 0.07, "high": 0.12},
+        },
+        {
+            "id": "gpt-image-2.6-flare",
+            "label": "gpt-image-2.6-flare（快速迭代）",
+            "unit_estimates_usd": {"low": 0.035, "medium": 0.07, "high": 0.12},
+        },
     ]
 
 

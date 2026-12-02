@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from product_studio.app import MODELS, PRESETS, STATIC_DIR
+from product_studio.app import STATIC_DIR
+from product_studio.catalog import list_public_models, list_public_presets
 from product_studio.settings import FACTORY_DEFAULTS
 
 
@@ -266,8 +267,8 @@ def _make_mock_config(global_defaults: dict[str, Any] | None = None) -> dict[str
     defaults = FACTORY_DEFAULTS.model_dump()
     return {
         "api_configured": True,
-        "presets": PRESETS,
-        "models": MODELS,
+        "presets": list_public_presets(),
+        "models": list_public_models(),
         "factory_defaults": defaults,
         "global_defaults": global_defaults if global_defaults is not None else defaults,
         "balance": {
@@ -414,11 +415,22 @@ def test_quality_option_labels_sync_across_model_lifecycle(
       resetToFactoryDefaults();
       const labelsAfterReset = readQualityLabels();
 
+      window.__testFetchOverride = async (u) => {
+        if (u.startsWith('/api/config')) {
+          return new Response('server error', { status: 500 });
+        }
+        return null;
+      };
+      await initApp();
+      const labelsOnConfigFailure = readQualityLabels();
+      window.__testFetchOverride = null;
+
       return {
         labelsOnInit,
         labelsAfterChange,
         labelsAfterRevert,
         labelsAfterReset,
+        labelsOnConfigFailure,
       };
     """
     result = _run_chrome_probe(
@@ -439,10 +451,16 @@ def test_quality_option_labels_sync_across_model_lifecycle(
         "medium（主力推荐 · 约 $0.07/张）",
         "high（最高细节 · 约 $0.12/张）",
     ]
+    expected_neutral = [
+        "low（快速省钱）",
+        "medium（主力推荐）",
+        "high（最高细节）",
+    ]
     assert result["labelsOnInit"] == expected_26
     assert result["labelsAfterChange"] == expected_25
     assert result["labelsAfterRevert"] == expected_26
     assert result["labelsAfterReset"] == expected_25
+    assert result["labelsOnConfigFailure"] == expected_neutral
 
 
 @pytest.mark.browser

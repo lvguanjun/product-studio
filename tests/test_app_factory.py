@@ -99,7 +99,7 @@ def test_create_app_defaults_outputs_to_cwd_and_serves_packaged_static_assets(
     assert "computeToolbarState" in static_resp.text
 
 
-def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_output_dir(
+def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_image_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     auth_headers: dict[str, str],
@@ -107,11 +107,12 @@ def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_output_dir(
     from product_studio.app import (
         create_app,
         get_balance_ledger,
-        get_output_dir,
+        get_image_store,
         get_settings_store,
     )
     from product_studio.balance import BalanceConfig, BalanceLedger
     from product_studio.settings import FACTORY_DEFAULTS, SettingsStore
+    from product_studio.storage import ProductImageStore
 
     monkeypatch.setenv("API_KEY", "sk-override-test")
 
@@ -121,8 +122,10 @@ def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_output_dir(
     (override_dir / "sample.png").write_bytes(b"png-bytes")
 
     now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    custom_image_store = ProductImageStore(override_dir)
     custom_ledger = BalanceLedger(
         override_dir,
+        image_store=custom_image_store,
         config_loader=lambda: BalanceConfig(monthly_budget_usd=99.0),
         now_fn=lambda: now,
     )
@@ -132,7 +135,7 @@ def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_output_dir(
     )
 
     app = create_app(output_dir=default_dir, load_env=False)
-    app.dependency_overrides[get_output_dir] = lambda: override_dir
+    app.dependency_overrides[get_image_store] = lambda: custom_image_store
     app.dependency_overrides[get_balance_ledger] = lambda: custom_ledger
     app.dependency_overrides[get_settings_store] = lambda: custom_settings_store
 
@@ -152,3 +155,27 @@ def test_routes_honor_fastapi_dependency_overrides_for_ledger_and_output_dir(
     file_resp = client.get("/api/outputs/sample.png", headers=auth_headers)
     assert file_resp.status_code == 200
     assert file_resp.content == b"png-bytes"
+
+
+def test_create_app_accepts_explicit_image_store(
+    tmp_path: Path,
+    auth_headers: dict[str, str],
+) -> None:
+    from product_studio.app import create_app
+    from product_studio.storage import ProductImageStore
+
+    store_dir = tmp_path / "injected_store"
+    store_dir.mkdir()
+    (store_dir / "a1b2c3d4e5f6_item_white.png").write_bytes(b"injected-bytes")
+    custom_store = ProductImageStore(store_dir)
+
+    app = create_app(
+        output_dir=tmp_path / "unused_default",
+        image_store=custom_store,
+        load_env=False,
+    )
+    client = TestClient(app)
+
+    resp = client.get("/api/outputs/a1b2c3d4e5f6_item_white.png", headers=auth_headers)
+    assert resp.status_code == 200
+    assert resp.content == b"injected-bytes"

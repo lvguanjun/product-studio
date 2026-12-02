@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from product_studio.catalog import get_model_pricing
+from product_studio.storage import ProductImageStore, atomic_write_json
+
 FALLBACK_IMAGE_COST_USD = 0.04
 TOKENS_PER_MILLION = 1_000_000.0
 DEFAULT_MONTHLY_BUDGET_USD = 25.0
@@ -19,14 +22,6 @@ DEFAULT_BILLING_TIMEZONE = "UTC"
 
 CostSource = Literal["usage", "fallback"]
 BalanceState = Literal["ok", "warn", "disabled", "unconfigured"]
-
-
-@dataclass(frozen=True)
-class ModelTokenPricing:
-    input_text_per_million: float
-    input_image_per_million: float
-    output_text_per_million: float
-    output_image_per_million: float
 
 
 @dataclass(frozen=True)
@@ -46,16 +41,6 @@ class BillingPeriod:
     start_ts: float
     next_reset_ts: float
     next_reset_iso: str
-
-
-_GPT_IMAGE_ACTIVE_PRICING = ModelTokenPricing(5.0, 8.0, 0.0, 30.0)
-
-MODEL_PRICING: dict[str, ModelTokenPricing] = {
-    "gpt-image-2.5-sunburst": _GPT_IMAGE_ACTIVE_PRICING,
-    "gpt-image-2.5-flare": _GPT_IMAGE_ACTIVE_PRICING,
-    "gpt-image-2.6-sunburst": _GPT_IMAGE_ACTIVE_PRICING,
-    "gpt-image-2.6-flare": _GPT_IMAGE_ACTIVE_PRICING,
-}
 
 
 def _safe_non_negative_int(value: Any) -> int:
@@ -152,7 +137,7 @@ def calculate_generation_cost(
     model: str,
     usage: dict[str, Any] | None,
 ) -> tuple[float, CostSource]:
-    pricing = MODEL_PRICING.get(model)
+    pricing = get_model_pricing(model)
     if pricing is None or not isinstance(usage, dict) or not usage:
         return FALLBACK_IMAGE_COST_USD, "fallback"
 
@@ -201,11 +186,17 @@ class BalanceLedger:
         self,
         outputs_dir: Path,
         *,
+        image_store: ProductImageStore | None = None,
         config_loader: Callable[[], BalanceConfig] = load_balance_config_from_env,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self._outputs_dir = Path(outputs_dir)
         self._ledger_dir = self._outputs_dir / ".balance"
+        self._image_store = (
+            image_store
+            if image_store is not None
+            else ProductImageStore(self._outputs_dir)
+        )
         self._config_loader = config_loader
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self._lock = threading.Lock()
@@ -214,15 +205,7 @@ class BalanceLedger:
         return self._ledger_dir / f"{key_fp}_{billing_month}.json"
 
     def _write_bucket(self, path: Path, payload: dict[str, Any]) -> None:
-        self._ledger_dir.mkdir(parents=True, exist_ok=True)
-        temp_path = path.with_name(
-            f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        )
-        temp_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(temp_path, path)
+        atomic_write_json(path, payload)
 
     def _load_or_init_bucket(
         self, key_fp: str, period: BillingPeriod
@@ -247,44 +230,24 @@ class BalanceLedger:
         )
         allow_legacy_without_fp = len(other_month_ledgers) == 0
 
+        period_records = self._image_store.list_records_in_period(
+            start_ts=period.start_ts,
+            end_ts=period.next_reset_ts,
+            key_fingerprint=key_fp,
+            include_unfingerprinted=allow_legacy_without_fp,
+        )
         entries: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        if self._outputs_dir.exists():
-            for meta_file in sorted(self._outputs_dir.glob("*.json")):
-                try:
-                    record = json.loads(meta_file.read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if not isinstance(record, dict):
-                    continue
-                created_at = record.get("created_at")
-                if not isinstance(created_at, (int, float)):
-                    continue
-                if not (period.start_ts <= float(created_at) < period.next_reset_ts):
-                    continue
-
-                record_fp = str(record.get("key_fingerprint") or "").strip()
-                if record_fp:
-                    if record_fp != key_fp:
-                        continue
-                elif not allow_legacy_without_fp:
-                    continue
-
-                item_id = str(record.get("id") or meta_file.stem)
-                if item_id in seen_ids:
-                    continue
-                seen_ids.add(item_id)
-
-                cost_usd, cost_source = resolve_record_cost(record)
-                entries.append(
-                    {
-                        "item_id": item_id,
-                        "model": str(record.get("model") or ""),
-                        "cost_usd": cost_usd,
-                        "cost_source": cost_source,
-                        "created_at": int(created_at),
-                    }
-                )
+        for record in period_records:
+            cost_usd, cost_source = resolve_record_cost(record)
+            entries.append(
+                {
+                    "item_id": str(record["id"]),
+                    "model": str(record.get("model") or ""),
+                    "cost_usd": cost_usd,
+                    "cost_source": cost_source,
+                    "created_at": int(record["created_at"]),
+                }
+            )
 
         tracked_used_usd = _sum_entries_cost(entries)
         bucket = {

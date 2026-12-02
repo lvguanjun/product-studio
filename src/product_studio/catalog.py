@@ -1,0 +1,142 @@
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal, TypedDict
+
+ModelId = Literal[
+    "gpt-image-2.5-sunburst",
+    "gpt-image-2.5-flare",
+    "gpt-image-2.6-sunburst",
+    "gpt-image-2.6-flare",
+]
+QualityLevel = Literal["low", "medium", "high"]
+
+DEFAULT_MODEL_ID: ModelId = "gpt-image-2.5-sunburst"
+
+
+@dataclass(frozen=True)
+class ModelTokenPricing:
+    input_text_per_million: float
+    input_image_per_million: float
+    output_text_per_million: float
+    output_image_per_million: float
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: ModelId
+    label: str
+    pricing: ModelTokenPricing
+    unit_estimates_usd: Mapping[QualityLevel, float]
+
+
+class ModelInfo(TypedDict):
+    id: ModelId
+    label: str
+    unit_estimates_usd: dict[QualityLevel, float]
+
+
+class ScenePreset(TypedDict):
+    id: str
+    name: str
+    tag: str
+    description: str
+    prompt: str
+
+
+_GPT_IMAGE_ACTIVE_PRICING = ModelTokenPricing(5.0, 8.0, 0.0, 30.0)
+_GPT_IMAGE_2_5_UNIT_ESTIMATES: Mapping[QualityLevel, float] = MappingProxyType(
+    {"low": 0.015, "medium": 0.04, "high": 0.12}
+)
+_GPT_IMAGE_2_6_UNIT_ESTIMATES: Mapping[QualityLevel, float] = MappingProxyType(
+    {"low": 0.035, "medium": 0.07, "high": 0.12}
+)
+
+MODEL_CATALOG: tuple[ModelSpec, ...] = (
+    ModelSpec(
+        id="gpt-image-2.5-sunburst",
+        label="gpt-image-2.5-sunburst（默认推荐）",
+        pricing=_GPT_IMAGE_ACTIVE_PRICING,
+        unit_estimates_usd=_GPT_IMAGE_2_5_UNIT_ESTIMATES,
+    ),
+    ModelSpec(
+        id="gpt-image-2.5-flare",
+        label="gpt-image-2.5-flare（快速）",
+        pricing=_GPT_IMAGE_ACTIVE_PRICING,
+        unit_estimates_usd=_GPT_IMAGE_2_5_UNIT_ESTIMATES,
+    ),
+    ModelSpec(
+        id="gpt-image-2.6-sunburst",
+        label="gpt-image-2.6-sunburst（精细编辑）",
+        pricing=_GPT_IMAGE_ACTIVE_PRICING,
+        unit_estimates_usd=_GPT_IMAGE_2_6_UNIT_ESTIMATES,
+    ),
+    ModelSpec(
+        id="gpt-image-2.6-flare",
+        label="gpt-image-2.6-flare（快速迭代）",
+        pricing=_GPT_IMAGE_ACTIVE_PRICING,
+        unit_estimates_usd=_GPT_IMAGE_2_6_UNIT_ESTIMATES,
+    ),
+)
+
+MODELS_BY_ID: Mapping[str, ModelSpec] = MappingProxyType(
+    {spec.id: spec for spec in MODEL_CATALOG}
+)
+
+PRESETS: tuple[ScenePreset, ...] = (
+    {
+        "id": "aliexpress_white",
+        "name": "速卖通白底主图",
+        "tag": "彻底白底 / 完整居中 / 裁切不补全",
+        "description": "提取商品主体换纯白底（含内部镂空与缝隙），去除截图 UI 与桌面反光色偏；完整商品自动居中 75–80%，局部裁切图严格保留原构图且绝不补全。",
+        "prompt": (
+            "Isolate only the main physical product from this image onto a clean, uniform pure solid white (#FFFFFF) studio background for an e-commerce product photo. "
+            "Completely remove all original background surfaces—including both the exterior background and any original background visible through interior holes, cutouts, handles, gaps, and transparent areas—"
+            "as well as any unrelated objects, webpage text, watermarks, app UI overlays, price tags, thumbnails, and mouse cursor arrows. "
+            "If an external overlay or watermark covers part of the product, faithfully restore only that locally covered surface without inventing new features.\n\n"
+            "Framing:\n"
+            "- If the entire product is clearly visible inside the frame, center it on pure white (#FFFFFF) at about 75–80% of the canvas with balanced white margins, uniform scaling, and a very subtle natural contact shadow beneath it.\n"
+            "- If any part of the product is cropped by the frame edges, shown only partially, or photographed as a close-up detail (or whenever uncertain), preserve the exact original crop, cutoff edges, position, proportions, and framing: "
+            "never outpaint, extend, reconstruct, complete edge-cropped casing/buttons/partial symbols/text, or recenter missing parts, and do not add extra drop shadow.\n\n"
+            "Fidelity & lighting:\n"
+            "Strictly preserve the real product's exact shape, proportions, inherent colors, textures, logos, printed/engraved text, numbers, button symbols, and on-device screens; "
+            "never rewrite, spell-check, invent, or artificially sharpen blurry or cropped characters—authenticity takes priority over sharpness. "
+            "Apply clean, even commercial studio lighting with subtle white balance correction to neutralize colored ambient casts or reflections from the original background while keeping true product colors accurate."
+        ),
+    },
+)
+
+
+def get_model_spec(model_id: str) -> ModelSpec | None:
+    return MODELS_BY_ID.get(model_id)
+
+
+def get_model_pricing(model_id: str) -> ModelTokenPricing | None:
+    spec = MODELS_BY_ID.get(model_id)
+    return spec.pricing if spec is not None else None
+
+
+def list_public_models() -> list[ModelInfo]:
+    return [
+        {
+            "id": spec.id,
+            "label": spec.label,
+            "unit_estimates_usd": dict(spec.unit_estimates_usd),
+        }
+        for spec in MODEL_CATALOG
+    ]
+
+
+def list_public_presets() -> list[ScenePreset]:
+    return [
+        {
+            "id": preset["id"],
+            "name": preset["name"],
+            "tag": preset["tag"],
+            "description": preset["description"],
+            "prompt": preset["prompt"],
+        }
+        for preset in PRESETS
+    ]
