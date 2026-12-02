@@ -4,13 +4,10 @@ import binascii
 import os
 import secrets
 import time
-import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, cast
 
-import httpx
 from dotenv import load_dotenv
 from fastapi import (
     APIRouter,
@@ -32,40 +29,39 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from product_studio.balance import (
-    BalanceLedger,
-    calculate_generation_cost,
-    compute_key_fingerprint,
-)
+from product_studio.balance import BalanceLedger
 from product_studio.catalog import (
     DEFAULT_MODEL_ID,
     ModelId,
+    QualityLevel,
     list_public_models,
     list_public_presets,
 )
-from product_studio.image_codec import (
-    postprocess_product_image,
-    preprocess_source_image,
-    render_source_preview,
+from product_studio.generation import (
+    GenerationError,
+    GenerationRequest,
+    HttpxUpstreamImageTransport,
+    ProductImageGenerator,
+    UpstreamImageTransport,
+    load_gateway_config_from_env,
 )
+from product_studio.image_codec import render_source_preview
 from product_studio.settings import (
     FACTORY_DEFAULTS,
     AdvancedSettings,
+    ExportFormat,
+    ExportSize,
     SettingsStore,
 )
 from product_studio.storage import ProductImageStore
 from product_studio.upstream_gate import (
-    GateQueueTimeoutError,
     UpstreamGate,
-    is_insufficient_quota_response,
     load_upstream_gate_config_from_env,
 )
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
 HEALTHZ_PATH = "/healthz"
-
-DEFAULT_GATEWAY_URL = "https://api.openai.com/v1"
 
 
 router = APIRouter()
@@ -104,30 +100,23 @@ def get_upstream_gate(request: Request) -> UpstreamGate:
     return cast(UpstreamGate, request.app.state.upstream_gate)
 
 
-class _BalanceThresholdExceededError(Exception):
-    def __init__(self, balance: dict[str, Any]) -> None:
-        self.balance = balance
-        super().__init__(str(balance.get("disabled_reason") or "余额不足"))
+def get_upstream_transport(request: Request) -> UpstreamImageTransport:
+    return cast(UpstreamImageTransport, request.app.state.upstream_transport)
 
 
-@dataclass(frozen=True)
-class _ChargedGenerationOutcome:
-    b64_image: str
-    usage: dict[str, Any]
-    cost_usd: float
-    cost_source: str
-    created_at: int
-    balance: dict[str, Any]
-
-
-def _balance_disabled_response(balance: dict[str, Any]) -> JSONResponse:
-    return JSONResponse(
-        status_code=402,
-        content={
-            "code": "BALANCE_BELOW_THRESHOLD",
-            "detail": balance["disabled_reason"],
-            "balance": balance,
-        },
+def get_product_image_generator(
+    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
+    ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
+    upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
+    upstream_transport: Annotated[
+        UpstreamImageTransport, Depends(get_upstream_transport)
+    ],
+) -> ProductImageGenerator:
+    return ProductImageGenerator(
+        image_store=image_store,
+        ledger=ledger,
+        upstream_gate=upstream_gate,
+        upstream_transport=upstream_transport,
     )
 
 
@@ -177,14 +166,6 @@ async def basic_auth_middleware(
     return await call_next(request)
 
 
-def get_api_config() -> tuple[str, str]:
-    api_key = (os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
-    base_url = (
-        (os.getenv("OPENAI_BASE_URL") or "").strip() or DEFAULT_GATEWAY_URL
-    ).rstrip("/")
-    return api_key, base_url
-
-
 @router.get("/")
 async def index() -> FileResponse:
     return FileResponse(STATIC_DIR / "index.html")
@@ -205,13 +186,13 @@ async def get_config(
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
     settings_store: Annotated[SettingsStore, Depends(get_settings_store)],
 ) -> JSONResponse:
-    api_key, base_url = get_api_config()
-    balance = ledger.get_status(api_key)
+    gateway_config = load_gateway_config_from_env()
+    balance = ledger.get_status(gateway_config.api_key)
     global_defaults = settings_store.load()
     return JSONResponse(
         {
-            "api_configured": bool(api_key),
-            "gateway_url": base_url,
+            "api_configured": bool(gateway_config.api_key),
+            "gateway_url": gateway_config.base_url,
             "default_model": global_defaults.model,
             "default_quality": global_defaults.quality,
             "factory_defaults": FACTORY_DEFAULTS.model_dump(),
@@ -236,8 +217,8 @@ async def update_settings(
 async def get_balance(
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
 ) -> JSONResponse:
-    api_key, _ = get_api_config()
-    return JSONResponse(ledger.get_status(api_key))
+    gateway_config = load_gateway_config_from_env()
+    return JSONResponse(ledger.get_status(gateway_config.api_key))
 
 
 @router.post("/api/preview")
@@ -262,184 +243,34 @@ async def preview_source_image(
 async def generate_image(
     file: Annotated[UploadFile, File()],
     prompt: Annotated[str, Form()],
-    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
-    ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
-    upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
+    generator: Annotated[ProductImageGenerator, Depends(get_product_image_generator)],
     model: Annotated[ModelId, Form()] = DEFAULT_MODEL_ID,
-    quality: Annotated[str, Form()] = "medium",
+    quality: Annotated[QualityLevel, Form()] = "medium",
     size: Annotated[str, Form()] = "auto",
-    export_size: Annotated[str, Form()] = "1000x1000",
-    export_format: Annotated[str, Form()] = "png",
+    export_size: Annotated[ExportSize, Form()] = "1000x1000",
+    export_format: Annotated[ExportFormat, Form()] = "png",
 ) -> JSONResponse:
-    api_key, base_url = get_api_config()
-    if not api_key:
-        raise HTTPException(
-            status_code=500, detail="未在 .env 中检测到 API_KEY 或 OPENAI_API_KEY"
-        )
-
-    current_balance = ledger.get_status(api_key)
-    if current_balance["disabled"]:
-        return _balance_disabled_response(current_balance)
-
     raw_upload = await file.read()
-    if not raw_upload:
-        raise HTTPException(status_code=400, detail="上传的图片为空")
-
-    started_at = time.time()
     try:
-        processed_bytes, preprocess_report = await asyncio.to_thread(
-            preprocess_source_image, raw_upload
-        )
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"图片预处理失败: {exc}") from exc
-
-    form_data: dict[str, str] = {
-        "model": model,
-        "prompt": prompt.strip(),
-        "size": size,
-        "quality": quality,
-        "output_format": "png",
-    }
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "User-Agent": "ProductStudio/1.0",
-    }
-    cf_aig_token = (os.getenv("CF_AIG_TOKEN") or "").strip()
-    if cf_aig_token:
-        headers["cf-aig-authorization"] = f"Bearer {cf_aig_token}"
-
-    def _recheck_balance_before_dispatch() -> None:
-        latest_balance = ledger.get_status(api_key)
-        if latest_balance["disabled"]:
-            raise _BalanceThresholdExceededError(latest_balance)
-
-    item_id = uuid.uuid4().hex[:12]
-    charged_outcome: _ChargedGenerationOutcome | None = None
-
-    def _record_charge_before_slot_release(upstream_response: httpx.Response) -> None:
-        nonlocal charged_outcome
-        if upstream_response.status_code != 200:
-            return
-        body = upstream_response.json()
-        data_items = body.get("data") or []
-        b64_image = data_items[0].get("b64_json") if data_items else None
-        if not b64_image:
-            return
-        usage_payload = body.get("usage") or {}
-        cost_usd_val, cost_source_val = calculate_generation_cost(model, usage_payload)
-        recorded_at = int(time.time())
-        balance_after_charge = ledger.record_charge(
-            api_key,
-            item_id=item_id,
-            model=model,
-            cost_usd=cost_usd_val,
-            cost_source=cost_source_val,
-            created_at=recorded_at,
-        )
-        charged_outcome = _ChargedGenerationOutcome(
-            b64_image=b64_image,
-            usage=usage_payload,
-            cost_usd=cost_usd_val,
-            cost_source=cost_source_val,
-            created_at=recorded_at,
-            balance=balance_after_charge,
-        )
-
-    try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            response = await upstream_gate.execute(
-                lambda: client.post(
-                    f"{base_url}/images/edits",
-                    headers=headers,
-                    data=form_data,
-                    files={"image": ("input.jpg", processed_bytes, "image/jpeg")},
-                ),
-                before_dispatch=_recheck_balance_before_dispatch,
-                on_final_response=_record_charge_before_slot_release,
+        result = await generator.generate(
+            GenerationRequest(
+                source_bytes=raw_upload,
+                source_filename=file.filename,
+                prompt=prompt,
+                model=model,
+                quality=quality,
+                size=size,
+                export_size=export_size,
+                export_format=export_format,
             )
-    except _BalanceThresholdExceededError as exc:
-        return _balance_disabled_response(exc.balance)
-    except GateQueueTimeoutError as exc:
+        )
+    except GenerationError as exc:
         return JSONResponse(
-            status_code=429,
-            content={
-                "code": "UPSTREAM_QUEUE_TIMEOUT",
-                "detail": str(exc),
-            },
-            headers={"Retry-After": str(exc.retry_after_seconds)},
+            status_code=exc.status_code,
+            content=exc.to_response_body(),
+            headers=exc.headers,
         )
-    except httpx.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="网关生成超时，请稍后重试") from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"请求网关失败: {exc}") from exc
-
-    if response.status_code != 200:
-        error_detail = response.text[:500]
-        try:
-            err_json = response.json()
-            if isinstance(err_json, dict) and "error" in err_json:
-                err_obj = err_json["error"]
-                error_detail = (
-                    err_obj.get("message", error_detail)
-                    if isinstance(err_obj, dict)
-                    else str(err_obj)
-                )
-        except ValueError:
-            pass
-        detail_text = f"API 返回错误 ({response.status_code}): {error_detail}"
-        if response.status_code == 429:
-            if is_insufficient_quota_response(response):
-                return JSONResponse(
-                    status_code=429,
-                    content={"code": "INSUFFICIENT_QUOTA", "detail": detail_text},
-                )
-            retry_after = upstream_gate.retry_after_seconds_for(response)
-            rate_limit_headers = (
-                {"Retry-After": str(retry_after)} if retry_after is not None else None
-            )
-            return JSONResponse(
-                status_code=429,
-                content={"code": "UPSTREAM_RATE_LIMITED", "detail": detail_text},
-                headers=rate_limit_headers,
-            )
-        raise HTTPException(
-            status_code=response.status_code,
-            detail=detail_text,
-        )
-
-    if charged_outcome is None:
-        raise HTTPException(status_code=502, detail="API 未返回图片数据")
-
-    raw_generated = base64.b64decode(charged_outcome.b64_image)
-    final_bytes, ext, mime_type, final_dims = await asyncio.to_thread(
-        postprocess_product_image,
-        raw_generated,
-        export_size=export_size,
-        export_format=export_format,
-    )
-
-    elapsed = round(time.time() - started_at, 2)
-    key_fingerprint = compute_key_fingerprint(api_key)
-    meta = image_store.save_product_image(
-        item_id=item_id,
-        image_bytes=final_bytes,
-        ext=ext,
-        mime_type=mime_type,
-        output_size=final_dims,
-        orig_name=file.filename,
-        model=model,
-        quality=quality,
-        elapsed=elapsed,
-        usage=charged_outcome.usage,
-        cost_usd=charged_outcome.cost_usd,
-        cost_source=charged_outcome.cost_source,
-        key_fingerprint=key_fingerprint,
-        preprocess=preprocess_report,
-        created_at=charged_outcome.created_at,
-    )
-
-    return JSONResponse({**meta, "balance": charged_outcome.balance})
+    return JSONResponse(result.to_response_payload())
 
 
 @router.get("/api/outputs/{filename}")
@@ -494,6 +325,7 @@ def create_app(
     ledger: BalanceLedger | None = None,
     settings_store: SettingsStore | None = None,
     upstream_gate: UpstreamGate | None = None,
+    upstream_transport: UpstreamImageTransport | None = None,
     load_env: bool = True,
 ) -> FastAPI:
     if load_env:
@@ -520,6 +352,11 @@ def create_app(
         if upstream_gate is not None
         else UpstreamGate(load_upstream_gate_config_from_env())
     )
+    resolved_upstream_transport: UpstreamImageTransport = (
+        upstream_transport
+        if upstream_transport is not None
+        else HttpxUpstreamImageTransport()
+    )
 
     app = FastAPI(title="速卖通白底主图批量工作室")
     app.state.output_dir = resolved_output_dir
@@ -527,6 +364,7 @@ def create_app(
     app.state.balance_ledger = resolved_ledger
     app.state.settings_store = resolved_settings_store
     app.state.upstream_gate = resolved_upstream_gate
+    app.state.upstream_transport = resolved_upstream_transport
     app.middleware("http")(basic_auth_middleware)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(router)
