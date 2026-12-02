@@ -7,7 +7,7 @@ import re
 import threading
 import uuid
 import zipfile
-from collections.abc import Callable, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,10 +68,29 @@ def allocate_unique_export_filename(
 
 
 @dataclass(frozen=True)
-class ResolvedOutputFile:
+class ResolvedProductImage:
     path: Path
     stored_filename: str
     export_filename: str
+
+
+@dataclass(frozen=True)
+class ProductImageWrite:
+    item_id: str
+    image_bytes: bytes
+    ext: str
+    mime_type: str
+    output_size: str
+    source_filename: str | None
+    model: str
+    quality: str
+    elapsed: float
+    usage: dict[str, Any]
+    cost_usd: float
+    cost_source: str
+    key_fingerprint: str
+    preprocess: dict[str, Any]
+    created_at: int
 
 
 def _sanitize_source_stem(orig_name: str | None) -> str:
@@ -93,53 +112,35 @@ class ProductImageStore:
     def output_dir(self) -> Path:
         return self._output_dir
 
-    def save_product_image(
-        self,
-        *,
-        item_id: str,
-        image_bytes: bytes,
-        ext: str,
-        mime_type: str,
-        output_size: str,
-        orig_name: str | None,
-        model: str,
-        quality: str,
-        elapsed: float,
-        usage: dict[str, Any],
-        cost_usd: float,
-        cost_source: str,
-        key_fingerprint: str,
-        preprocess: dict[str, Any],
-        created_at: int,
-    ) -> dict[str, Any]:
-        safe_stem = _sanitize_source_stem(orig_name)
-        saved_name = f"{item_id}_{safe_stem}_white.{ext}"
-        export_name = f"{safe_stem}_white.{ext}"
+    def save_product_image(self, write: ProductImageWrite) -> dict[str, Any]:
+        safe_stem = _sanitize_source_stem(write.source_filename)
+        saved_name = f"{write.item_id}_{safe_stem}_white.{write.ext}"
+        export_name = f"{safe_stem}_white.{write.ext}"
 
         meta: dict[str, Any] = {
-            "id": item_id,
+            "id": write.item_id,
             "filename": saved_name,
             "export_filename": export_name,
-            "orig_name": orig_name or "image.png",
+            "orig_name": write.source_filename or "image.png",
             "url": f"/api/outputs/{saved_name}",
-            "mime": mime_type,
-            "size_kb": round(len(image_bytes) / 1024, 1),
-            "output_size": output_size,
-            "model": model,
-            "quality": quality,
-            "elapsed": elapsed,
-            "usage": usage,
-            "cost_usd": cost_usd,
-            "cost_source": cost_source,
-            "key_fingerprint": key_fingerprint,
-            "preprocess": preprocess,
-            "created_at": created_at,
+            "mime": write.mime_type,
+            "size_kb": round(len(write.image_bytes) / 1024, 1),
+            "output_size": write.output_size,
+            "model": write.model,
+            "quality": write.quality,
+            "elapsed": write.elapsed,
+            "usage": write.usage,
+            "cost_usd": write.cost_usd,
+            "cost_source": write.cost_source,
+            "key_fingerprint": write.key_fingerprint,
+            "preprocess": write.preprocess,
+            "created_at": write.created_at,
         }
-        atomic_write_bytes(self._output_dir / saved_name, image_bytes)
-        atomic_write_json(self._output_dir / f"{item_id}.json", meta)
+        atomic_write_bytes(self._output_dir / saved_name, write.image_bytes)
+        atomic_write_json(self._output_dir / f"{write.item_id}.json", meta)
         return meta
 
-    def resolve_output_file(self, filename: str) -> ResolvedOutputFile | None:
+    def resolve_product_image(self, filename: str) -> ResolvedProductImage | None:
         if (
             not filename
             or "\x00" in filename
@@ -162,46 +163,40 @@ class ProductImageStore:
             return None
         if resolved.parent != base_dir or not resolved.is_file():
             return None
-        return ResolvedOutputFile(
+        return ResolvedProductImage(
             path=resolved,
             stored_filename=filename,
             export_filename=derive_export_filename(filename),
         )
 
-    def list_history(
-        self,
-        limit: int = 40,
-        *,
-        cost_resolver: Callable[[dict[str, Any]], tuple[float, str]] | None = None,
-    ) -> list[dict[str, Any]]:
-        if not self._output_dir.exists() or limit <= 0:
-            return []
-
-        if cost_resolver is None:
-            from product_studio.balance import resolve_record_cost
-
-            resolver: Callable[[dict[str, Any]], tuple[float, str]] = (
-                resolve_record_cost
-            )
-        else:
-            resolver = cost_resolver
-
-        records: list[dict[str, Any]] = []
-        for meta_file in self._output_dir.glob("*.json"):
+    def _iter_sidecar_records(self) -> Iterator[tuple[Path, dict[str, Any]]]:
+        if not self._output_dir.exists():
+            return
+        for meta_file in sorted(self._output_dir.glob("*.json")):
             try:
                 record = json.loads(meta_file.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if not isinstance(record, dict):
                 continue
+            yield meta_file, record
+
+    def list_history(self, limit: int = 40) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+
+        from product_studio.balance import resolve_record_cost
+
+        records: list[dict[str, Any]] = []
+        for _, record in self._iter_sidecar_records():
             raw_filename = record.get("filename")
             if not isinstance(raw_filename, str):
                 continue
-            resolved_img = self.resolve_output_file(raw_filename)
+            resolved_img = self.resolve_product_image(raw_filename)
             if resolved_img is None:
                 continue
             if "cost_usd" not in record:
-                cost_usd, cost_source = resolver(record)
+                cost_usd, cost_source = resolve_record_cost(record)
                 record["cost_usd"] = cost_usd
                 record["cost_source"] = cost_source
             if not record.get("export_filename"):
@@ -217,7 +212,7 @@ class ProductImageStore:
         used_lower_names: set[str] = set()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
             for raw_name in filenames:
-                resolved = self.resolve_output_file(raw_name)
+                resolved = self.resolve_product_image(raw_name)
                 if resolved is None:
                     continue
                 export_name = allocate_unique_export_filename(
@@ -240,18 +235,9 @@ class ProductImageStore:
         key_fingerprint: str,
         include_unfingerprinted: bool,
     ) -> list[dict[str, Any]]:
-        if not self._output_dir.exists():
-            return []
-
         matched: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
-        for meta_file in sorted(self._output_dir.glob("*.json")):
-            try:
-                record = json.loads(meta_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(record, dict):
-                continue
+        for meta_file, record in self._iter_sidecar_records():
             created_at = record.get("created_at")
             if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
                 continue

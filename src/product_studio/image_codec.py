@@ -8,7 +8,7 @@ from typing import Any
 import pillow_heif
 from PIL import Image, ImageChops, ImageCms, ImageOps
 
-from product_studio.settings import ExportSize
+from product_studio.settings import ExportFormat, ExportSize
 
 PURE_WHITE = (255, 255, 255)
 MAX_INPUT_EDGE_PX = 2048
@@ -33,6 +33,14 @@ _NON_PURE_WHITE_LUT = [255 if value < 255 else 0 for value in range(256)]
 
 pillow_heif.register_heif_opener()
 _SRGB_PROFILE = ImageCms.createProfile("sRGB")
+
+
+@dataclass(frozen=True)
+class EncodedProductImage:
+    image_bytes: bytes
+    ext: str
+    mime_type: str
+    output_size: str
 
 
 @dataclass(frozen=True)
@@ -347,9 +355,9 @@ def _frame_square_product_image(image: Image.Image, target_edge: int) -> Image.I
 
 def postprocess_product_image(
     raw_bytes: bytes,
-    export_size: ExportSize | str = "native",
-    export_format: str = "png",
-) -> tuple[bytes, str, str, str]:
+    export_size: ExportSize = "native",
+    export_format: ExportFormat = "png",
+) -> EncodedProductImage:
     opened = Image.open(io.BytesIO(raw_bytes))
     flattened, _ = _flatten_to_white_rgb(opened)
     image = _normalize_outer_near_white(flattened)
@@ -363,9 +371,24 @@ def postprocess_product_image(
     buffer = io.BytesIO()
     if fmt in ("jpg", "jpeg"):
         image.save(buffer, format="JPEG", quality=94, optimize=True)
-        return buffer.getvalue(), "jpg", "image/jpeg", final_dims
+        return EncodedProductImage(
+            image_bytes=buffer.getvalue(),
+            ext="jpg",
+            mime_type="image/jpeg",
+            output_size=final_dims,
+        )
     if fmt == "webp":
         image.save(buffer, format="WEBP", quality=92, method=6)
-        return buffer.getvalue(), "webp", "image/webp", final_dims
+        return EncodedProductImage(
+            image_bytes=buffer.getvalue(),
+            ext="webp",
+            mime_type="image/webp",
+            output_size=final_dims,
+        )
     image.save(buffer, format="PNG", optimize=True)
-    return buffer.getvalue(), "png", "image/png", final_dims
+    return EncodedProductImage(
+        image_bytes=buffer.getvalue(),
+        ext="png",
+        mime_type="image/png",
+        output_size=final_dims,
+    )

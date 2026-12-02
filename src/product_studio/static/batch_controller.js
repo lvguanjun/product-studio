@@ -240,24 +240,13 @@
   }
 
   function resolveModelUnitEstimates(model, modelCatalog) {
-    if (!model || !modelCatalog) return null;
-    if (Array.isArray(modelCatalog)) {
-      const entry = modelCatalog.find((item) => item && item.id === model);
-      return entry &&
-        entry.unit_estimates_usd &&
-        typeof entry.unit_estimates_usd === "object"
-        ? entry.unit_estimates_usd
-        : null;
-    }
-    if (typeof modelCatalog === "object") {
-      const entry = modelCatalog[model];
-      if (!entry || typeof entry !== "object") return null;
-      if (entry.unit_estimates_usd && typeof entry.unit_estimates_usd === "object") {
-        return entry.unit_estimates_usd;
-      }
-      return entry;
-    }
-    return null;
+    if (!model || !Array.isArray(modelCatalog)) return null;
+    const entry = modelCatalog.find((item) => item && item.id === model);
+    return entry &&
+      entry.unit_estimates_usd &&
+      typeof entry.unit_estimates_usd === "object"
+      ? entry.unit_estimates_usd
+      : null;
   }
 
   function estimateUnitCostUsd(model, quality, modelCatalog) {
@@ -1346,18 +1335,29 @@
         completed.length,
         supportsFolderExport()
       );
-      if (exportMode === "single") {
-        const onlyResult = completed[0].result;
-        const exportName = deriveExportFilename(onlyResult);
-        if (typeof adapters.downloadSingle === "function") {
-          adapters.downloadSingle(onlyResult.url, exportName);
+      try {
+        if (exportMode === "single") {
+          const onlyResult = completed[0].result;
+          const exportName = deriveExportFilename(onlyResult);
+          if (typeof adapters.downloadSingle === "function") {
+            adapters.downloadSingle(onlyResult.url, exportName);
+          }
+          return { mode: "single", exportName, url: onlyResult.url };
         }
-        return { mode: "single", exportName, url: onlyResult.url };
+        if (exportMode === "folder") {
+          return await exportToFolder();
+        }
+        return await exportToZip();
+      } catch (err) {
+        if (err && typeof err === "object") {
+          try {
+            err.exportMode = exportMode;
+          } catch {
+            // ignore non-extensible errors
+          }
+        }
+        throw err;
       }
-      if (exportMode === "folder") {
-        return exportToFolder();
-      }
-      return exportToZip();
     }
 
     return {

@@ -80,10 +80,6 @@ def resolve_output_dir(output_dir: Path | None = None) -> Path:
     return Path.cwd() / "outputs"
 
 
-def get_output_dir(request: Request) -> Path:
-    return cast(Path, request.app.state.output_dir)
-
-
 def get_image_store(request: Request) -> ProductImageStore:
     return cast(ProductImageStore, request.app.state.image_store)
 
@@ -252,7 +248,7 @@ async def generate_image(
 ) -> JSONResponse:
     raw_upload = await file.read()
     try:
-        result = await generator.generate(
+        outcome = await generator.generate(
             GenerationRequest(
                 source_bytes=raw_upload,
                 source_filename=file.filename,
@@ -270,7 +266,7 @@ async def generate_image(
             content=exc.to_response_body(),
             headers=exc.headers,
         )
-    return JSONResponse(result.to_response_payload())
+    return JSONResponse(outcome.to_response_payload())
 
 
 @router.get("/api/outputs/{filename}")
@@ -278,7 +274,7 @@ async def get_output_file(
     filename: str,
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
 ) -> FileResponse:
-    resolved = image_store.resolve_output_file(filename)
+    resolved = image_store.resolve_product_image(filename)
     if resolved is None:
         raise HTTPException(status_code=404, detail="文件不存在")
     return FileResponse(resolved.path, filename=resolved.export_filename)
@@ -331,7 +327,11 @@ def create_app(
     if load_env:
         load_local_env()
 
-    resolved_output_dir = resolve_output_dir(output_dir)
+    resolved_output_dir = (
+        image_store.output_dir
+        if output_dir is None and image_store is not None
+        else resolve_output_dir(output_dir)
+    )
     resolved_image_store = (
         image_store
         if image_store is not None

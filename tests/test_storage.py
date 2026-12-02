@@ -10,6 +10,8 @@ import pytest
 from product_studio.balance import BalanceConfig, BalanceLedger, compute_key_fingerprint
 from product_studio.storage import (
     ProductImageStore,
+    ProductImageWrite,
+    ResolvedProductImage,
     allocate_unique_export_filename,
     atomic_write_bytes,
     atomic_write_json,
@@ -88,21 +90,23 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
     image_bytes = b"\x89PNG\r\n\x1a\nfake-image"
 
     meta = store.save_product_image(
-        item_id="a1b2c3d4e5f6",
-        image_bytes=image_bytes,
-        ext="png",
-        mime_type="image/png",
-        output_size="1000x1000",
-        orig_name="SKU 42 / hero!.jpg",
-        model="gpt-image-2.5-sunburst",
-        quality="medium",
-        elapsed=1.25,
-        usage={"total_tokens": 120},
-        cost_usd=0.021289,
-        cost_source="usage",
-        key_fingerprint="deadbeef1234",
-        preprocess={"orig_size": "1200x1200"},
-        created_at=1764158400,
+        ProductImageWrite(
+            item_id="a1b2c3d4e5f6",
+            image_bytes=image_bytes,
+            ext="png",
+            mime_type="image/png",
+            output_size="1000x1000",
+            source_filename="SKU 42 / hero!.jpg",
+            model="gpt-image-2.5-sunburst",
+            quality="medium",
+            elapsed=1.25,
+            usage={"total_tokens": 120},
+            cost_usd=0.021289,
+            cost_source="usage",
+            key_fingerprint="deadbeef1234",
+            preprocess={"orig_size": "1200x1200"},
+            created_at=1764158400,
+        )
     )
 
     assert meta["id"] == "a1b2c3d4e5f6"
@@ -126,13 +130,13 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
         "a1b2c3d4e5f6_hero_white.png",
     ]
 
-    resolved = store.resolve_output_file(meta["filename"])
-    assert resolved is not None
+    resolved = store.resolve_product_image(meta["filename"])
+    assert isinstance(resolved, ResolvedProductImage)
     assert resolved.path == saved_img.resolve()
     assert resolved.export_filename == "hero_white.png"
 
 
-def test_resolve_output_file_blocks_path_traversal_hidden_files_and_symlinks(
+def test_resolve_product_image_blocks_path_traversal_hidden_files_and_symlinks(
     tmp_path: Path,
 ) -> None:
     outputs = tmp_path / "outputs"
@@ -153,7 +157,7 @@ def test_resolve_output_file_blocks_path_traversal_hidden_files_and_symlinks(
 
     store = ProductImageStore(outputs)
 
-    valid = store.resolve_output_file("a1b2c3d4e5f6_lamp_white.png")
+    valid = store.resolve_product_image("a1b2c3d4e5f6_lamp_white.png")
     assert valid is not None
     assert valid.export_filename == "lamp_white.png"
 
@@ -175,7 +179,7 @@ def test_resolve_output_file_blocks_path_traversal_hidden_files_and_symlinks(
         "bad\x00name.png",
     ]
     for candidate in blocked_names:
-        assert store.resolve_output_file(candidate) is None, candidate
+        assert store.resolve_product_image(candidate) is None, candidate
 
 
 def test_list_history_sorts_newest_first_backfills_legacy_fields_and_skips_orphans(

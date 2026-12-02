@@ -22,6 +22,7 @@ from product_studio.generation import (
     ApiNotConfiguredError,
     BalanceThresholdExceededError,
     GatewayConfig,
+    GenerationOutcome,
     GenerationRequest,
     HttpxUpstreamImageTransport,
     InsufficientQuotaError,
@@ -35,6 +36,8 @@ from product_studio.generation import (
     UpstreamRequestTimeoutError,
     UpstreamTimeoutError,
 )
+from product_studio.image_codec import EncodedProductImage
+from product_studio.settings import ExportFormat, ExportSize
 from product_studio.storage import ProductImageStore
 from product_studio.upstream_gate import UpstreamGate, UpstreamGateConfig
 
@@ -438,9 +441,9 @@ async def test_generator_offloads_preprocess_and_postprocess_to_worker_threads(
 
     def tracked_postprocess(
         raw_bytes: bytes,
-        export_size: Any = "native",
-        export_format: str = "png",
-    ) -> tuple[bytes, str, str, str]:
+        export_size: ExportSize = "native",
+        export_format: ExportFormat = "png",
+    ) -> EncodedProductImage:
         observed_threads["postprocess"] = threading.get_ident()
         return real_postprocess(
             raw_bytes, export_size=export_size, export_format=export_format
@@ -465,7 +468,8 @@ async def test_generator_offloads_preprocess_and_postprocess_to_worker_threads(
         config_loader=lambda: GatewayConfig(api_key="sk-threads"),
     )
 
-    await generator.generate(_make_request())
+    outcome = await generator.generate(_make_request())
+    assert isinstance(outcome, GenerationOutcome)
     assert observed_threads["preprocess"] != event_loop_thread_id
     assert observed_threads["postprocess"] != event_loop_thread_id
 

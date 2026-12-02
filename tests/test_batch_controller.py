@@ -1073,6 +1073,80 @@ def test_controller_folder_export_zip_export_and_single_export_orchestration() -
         folderSupported = false;
         const zipRes = await controller.exportPrimary();
 
+        // Errors from exportPrimary tag the selected exportMode so callers show the right toast
+        const folderErrorController = bc.createBatchController({
+          adapters: {
+            supportsFolderExport: () => true,
+            createObjectUrl(file) { return "blob:" + file.name; },
+            revokeObjectUrl() {},
+            async generateImage({ file }) {
+              return {
+                ok: true,
+                status: 200,
+                data: {
+                  filename: `bbbbbbbbbbbb_${file.name}`,
+                  url: `/api/download/${file.name}`,
+                  created_at: 1,
+                  cost_usd: 0.04,
+                },
+              };
+            },
+            async pickDirectory() {
+              throw new Error("permission denied");
+            },
+            async fetchExportBlob() {
+              return "bytes";
+            },
+          },
+        });
+        folderErrorController.addFiles([
+          { name: "f1.png", type: "image/png", size: 10 },
+          { name: "f2.png", type: "image/png", size: 10 },
+        ]);
+        await folderErrorController.runBatch({ prompt: "Pure white" });
+        let folderErrorMode = null;
+        try {
+          await folderErrorController.exportPrimary();
+        } catch (err) {
+          folderErrorMode = err.exportMode;
+        }
+
+        const zipErrorController = bc.createBatchController({
+          adapters: {
+            supportsFolderExport: () => false,
+            createObjectUrl(file) { return "blob:" + file.name; },
+            revokeObjectUrl() {},
+            async generateImage({ file }) {
+              return {
+                ok: true,
+                status: 200,
+                data: {
+                  filename: `cccccccccccc_${file.name}`,
+                  url: `/api/download/${file.name}`,
+                  created_at: 1,
+                  cost_usd: 0.04,
+                },
+              };
+            },
+            async exportZip() {
+              throw new Error("ZIP 打包失败 (500)");
+            },
+          },
+        });
+        zipErrorController.addFiles([
+          { name: "z1.png", type: "image/png", size: 10 },
+          { name: "z2.png", type: "image/png", size: 10 },
+        ]);
+        await zipErrorController.runBatch({ prompt: "Pure white" });
+        let zipErrorMode = null;
+        let zipErrorMessage = null;
+        try {
+          await zipErrorController.exportPrimary();
+        } catch (err) {
+          zipErrorMode = err.exportMode;
+          zipErrorMessage = err.message;
+        }
+
         return {
           singleRes,
           singleDownloads,
@@ -1083,6 +1157,9 @@ def test_controller_folder_export_zip_export_and_single_export_orchestration() -
           cancelledRes,
           zipRes,
           zipCalls,
+          folderErrorMode,
+          zipErrorMode,
+          zipErrorMessage,
           finalIsExporting: controller.getSnapshot().isExporting,
         };
         """
@@ -1121,4 +1198,7 @@ def test_controller_folder_export_zip_export_and_single_export_orchestration() -
             "aaaaaaaaaaaa_disk_fail.png",
         ]
     ]
+    assert result["folderErrorMode"] == "folder"
+    assert result["zipErrorMode"] == "zip"
+    assert result["zipErrorMessage"] == "ZIP 打包失败 (500)"
     assert result["finalIsExporting"] is False

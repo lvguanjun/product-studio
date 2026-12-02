@@ -23,7 +23,7 @@ from product_studio.image_codec import (
     preprocess_source_image,
 )
 from product_studio.settings import ExportFormat, ExportSize
-from product_studio.storage import ProductImageStore
+from product_studio.storage import ProductImageStore, ProductImageWrite
 from product_studio.upstream_gate import (
     GateQueueTimeoutError,
     UpstreamGate,
@@ -181,7 +181,7 @@ class GenerationRequest:
 
 
 @dataclass(frozen=True)
-class GenerationResult:
+class GenerationOutcome:
     metadata: dict[str, Any]
     balance: dict[str, Any]
 
@@ -322,7 +322,7 @@ class ProductImageGenerator:
         self._upstream_transport = upstream_transport
         self._config_loader = config_loader
 
-    async def generate(self, request: GenerationRequest) -> GenerationResult:
+    async def generate(self, request: GenerationRequest) -> GenerationOutcome:
         config = self._config_loader()
         if not config.api_key:
             raise ApiNotConfiguredError()
@@ -430,7 +430,7 @@ class ProductImageGenerator:
             raise UpstreamGatewayError("API 未返回图片数据", status_code=502)
 
         raw_generated = base64.b64decode(charged_outcome.b64_image)
-        final_bytes, ext, mime_type, final_dims = await asyncio.to_thread(
+        encoded = await asyncio.to_thread(
             postprocess_product_image,
             raw_generated,
             export_size=request.export_size,
@@ -440,20 +440,22 @@ class ProductImageGenerator:
         elapsed = round(time.time() - started_at, 2)
         key_fingerprint = compute_key_fingerprint(config.api_key)
         meta = self._image_store.save_product_image(
-            item_id=item_id,
-            image_bytes=final_bytes,
-            ext=ext,
-            mime_type=mime_type,
-            output_size=final_dims,
-            orig_name=request.source_filename,
-            model=request.model,
-            quality=request.quality,
-            elapsed=elapsed,
-            usage=charged_outcome.usage,
-            cost_usd=charged_outcome.cost_usd,
-            cost_source=charged_outcome.cost_source,
-            key_fingerprint=key_fingerprint,
-            preprocess=preprocess_report,
-            created_at=charged_outcome.created_at,
+            ProductImageWrite(
+                item_id=item_id,
+                image_bytes=encoded.image_bytes,
+                ext=encoded.ext,
+                mime_type=encoded.mime_type,
+                output_size=encoded.output_size,
+                source_filename=request.source_filename,
+                model=request.model,
+                quality=request.quality,
+                elapsed=elapsed,
+                usage=charged_outcome.usage,
+                cost_usd=charged_outcome.cost_usd,
+                cost_source=charged_outcome.cost_source,
+                key_fingerprint=key_fingerprint,
+                preprocess=preprocess_report,
+                created_at=charged_outcome.created_at,
+            )
         )
-        return GenerationResult(metadata=meta, balance=charged_outcome.balance)
+        return GenerationOutcome(metadata=meta, balance=charged_outcome.balance)

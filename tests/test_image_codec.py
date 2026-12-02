@@ -9,6 +9,7 @@ import pytest
 from PIL import Image, ImageCms, ImageDraw, UnidentifiedImageError
 
 from product_studio.image_codec import (
+    EncodedProductImage,
     postprocess_product_image,
     preprocess_source_image,
     render_source_preview,
@@ -241,14 +242,19 @@ def test_postprocess_native_preserves_non_square_aspect_and_normalizes_outer_nea
     draw.rectangle((40, 60, 160, 240), fill=(35, 40, 48))
     draw.rectangle((80, 110, 120, 150), fill=(253, 253, 253))
 
-    product_image_bytes, ext, mime, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="native",
         export_format="png",
     )
 
-    assert (ext, mime, dims) == ("png", "image/png", "200x300")
-    decoded = _decode_rgb(product_image_bytes)
+    assert isinstance(encoded, EncodedProductImage)
+    assert (encoded.ext, encoded.mime_type, encoded.output_size) == (
+        "png",
+        "image/png",
+        "200x300",
+    )
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.size == (200, 300)
     assert decoded.getpixel((5, 5)) == (255, 255, 255)
     assert decoded.getpixel((195, 295)) == (255, 255, 255)
@@ -260,14 +266,14 @@ def test_postprocess_flattens_rgb_trns_transparency_key_to_white() -> None:
     generated_image = Image.new("RGB", (60, 60), (0, 0, 0))
     ImageDraw.Draw(generated_image).rectangle((15, 15, 45, 45), fill=(40, 80, 120))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG", transparency=(0, 0, 0)),
         export_size="native",
         export_format="png",
     )
 
-    assert dims == "60x60"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "60x60"
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.getpixel((5, 5)) == (255, 255, 255)
     assert decoded.getpixel((30, 30)) == (40, 80, 120)
 
@@ -279,14 +285,18 @@ def test_postprocess_square_right_cropped_portrait_aligns_flush_right_without_se
     draw = ImageDraw.Draw(generated_image)
     draw.rectangle((80, 60, 199, 340), fill=(40, 50, 60))
 
-    product_image_bytes, ext, mime, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="1000x1000",
         export_format="png",
     )
 
-    assert (ext, mime, dims) == ("png", "image/png", "1000x1000")
-    decoded = _decode_rgb(product_image_bytes)
+    assert (encoded.ext, encoded.mime_type, encoded.output_size) == (
+        "png",
+        "image/png",
+        "1000x1000",
+    )
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.size == (1000, 1000)
     assert decoded.getpixel((0, 500)) == (255, 255, 255)
     assert decoded.getpixel((499, 500)) == (255, 255, 255)
@@ -304,14 +314,14 @@ def test_postprocess_square_left_cropped_portrait_aligns_flush_left() -> None:
     draw = ImageDraw.Draw(generated_image)
     draw.rectangle((0, 80, 120, 320), fill=(180, 60, 40))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="800x800",
         export_format="png",
     )
 
-    assert dims == "800x800"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "800x800"
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.getpixel((0, 400)) == (180, 60, 40)
     assert decoded.getpixel((230, 400)) == (180, 60, 40)
     assert decoded.getpixel((799, 400)) == (255, 255, 255)
@@ -323,14 +333,14 @@ def test_postprocess_square_narrow_one_pixel_edge_contact_still_aligns_flush() -
     draw.rectangle((100, 160, 198, 240), fill=(50, 60, 70))
     generated_image.putpixel((199, 200), (50, 60, 70))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="800x800",
         export_format="png",
     )
 
-    assert dims == "800x800"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "800x800"
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.getpixel((100, 400)) == (255, 255, 255)
     assert decoded.getpixel((798, 400)) != (255, 255, 255)
 
@@ -341,24 +351,24 @@ def test_postprocess_square_top_and_bottom_cropped_landscapes_align_to_cropped_e
     bottom_cropped = Image.new("RGB", (400, 200), (255, 255, 255))
     ImageDraw.Draw(bottom_cropped).rectangle((80, 60, 320, 199), fill=(30, 120, 80))
 
-    bottom_product_image_bytes, _, _, _ = postprocess_product_image(
+    bottom_encoded = postprocess_product_image(
         _encode_image(bottom_cropped, fmt="PNG"),
         export_size="800x800",
         export_format="png",
     )
-    decoded_bottom = _decode_rgb(bottom_product_image_bytes)
+    decoded_bottom = _decode_rgb(bottom_encoded.image_bytes)
     assert decoded_bottom.getpixel((400, 799)) == (30, 120, 80)
     assert decoded_bottom.getpixel((400, 10)) == (255, 255, 255)
 
     top_cropped = Image.new("RGB", (400, 200), (255, 255, 255))
     ImageDraw.Draw(top_cropped).rectangle((80, 0, 320, 140), fill=(30, 120, 80))
 
-    top_product_image_bytes, _, _, _ = postprocess_product_image(
+    top_encoded = postprocess_product_image(
         _encode_image(top_cropped, fmt="PNG"),
         export_size="800x800",
         export_format="png",
     )
-    decoded_top = _decode_rgb(top_product_image_bytes)
+    decoded_top = _decode_rgb(top_encoded.image_bytes)
     assert decoded_top.getpixel((400, 0)) == (30, 120, 80)
     assert decoded_top.getpixel((400, 790)) == (255, 255, 255)
 
@@ -372,14 +382,14 @@ def test_postprocess_square_both_opposite_edges_cropped_centers_without_recroppi
     draw.rectangle((60, 40, 140, 70), fill=(220, 40, 40))
     draw.rectangle((60, 330, 140, 360), fill=(40, 180, 60))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="800x800",
         export_format="png",
     )
 
-    assert dims == "800x800"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "800x800"
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.getpixel((100, 400)) == (255, 255, 255)
     assert decoded.getpixel((700, 400)) == (255, 255, 255)
     assert decoded.getpixel((205, 400)) == (60, 70, 90)
@@ -396,14 +406,14 @@ def test_postprocess_square_complete_product_auto_fits_subject_to_80_percent_cen
     draw.rectangle((40, 60, 139, 259), fill=(50, 90, 160))
     draw.rectangle((45, 260, 134, 269), fill=(235, 235, 235))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="1000x1000",
         export_format="png",
     )
 
-    assert dims == "1000x1000"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "1000x1000"
+    decoded = _decode_rgb(encoded.image_bytes)
     gray = decoded.convert("L")
     non_white_lut = [255 if value < 250 else 0 for value in range(256)]
     bbox = gray.point(non_white_lut).getbbox()
@@ -426,14 +436,14 @@ def test_postprocess_square_preserves_pale_white_product_and_subtle_shadow() -> 
     draw.rectangle((80, 100, 219, 299), fill=(249, 249, 249))
     draw.rectangle((90, 300, 209, 319), fill=(249, 249, 249))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="1000x1000",
         export_format="png",
     )
 
-    assert dims == "1000x1000"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "1000x1000"
+    decoded = _decode_rgb(encoded.image_bytes)
     non_white_lut = [255 if value < 255 else 0 for value in range(256)]
     bbox = decoded.convert("L").point(non_white_lut).getbbox()
     assert bbox is not None
@@ -445,14 +455,14 @@ def test_postprocess_square_preserves_pale_white_product_and_subtle_shadow() -> 
 def test_postprocess_square_pure_white_image_returns_valid_white_square() -> None:
     generated_image = Image.new("RGB", (200, 300), (255, 255, 255))
 
-    product_image_bytes, _, _, dims = postprocess_product_image(
+    encoded = postprocess_product_image(
         _encode_image(generated_image, fmt="PNG"),
         export_size="800x800",
         export_format="png",
     )
 
-    assert dims == "800x800"
-    decoded = _decode_rgb(product_image_bytes)
+    assert encoded.output_size == "800x800"
+    decoded = _decode_rgb(encoded.image_bytes)
     assert decoded.size == (800, 800)
     assert decoded.getpixel((400, 400)) == (255, 255, 255)
 
@@ -462,14 +472,22 @@ def test_postprocess_encodes_jpeg_and_webp_export_formats() -> None:
     ImageDraw.Draw(generated_image).rectangle((30, 30, 90, 90), fill=(25, 110, 180))
     raw_png = _encode_image(generated_image, fmt="PNG")
 
-    jpg_bytes, jpg_ext, jpg_mime, jpg_dims = postprocess_product_image(
+    jpg_encoded = postprocess_product_image(
         raw_png, export_size="native", export_format="jpg"
     )
-    assert (jpg_ext, jpg_mime, jpg_dims) == ("jpg", "image/jpeg", "120x120")
-    assert Image.open(io.BytesIO(jpg_bytes)).format == "JPEG"
+    assert (jpg_encoded.ext, jpg_encoded.mime_type, jpg_encoded.output_size) == (
+        "jpg",
+        "image/jpeg",
+        "120x120",
+    )
+    assert Image.open(io.BytesIO(jpg_encoded.image_bytes)).format == "JPEG"
 
-    webp_bytes, webp_ext, webp_mime, webp_dims = postprocess_product_image(
+    webp_encoded = postprocess_product_image(
         raw_png, export_size="native", export_format="webp"
     )
-    assert (webp_ext, webp_mime, webp_dims) == ("webp", "image/webp", "120x120")
-    assert Image.open(io.BytesIO(webp_bytes)).format == "WEBP"
+    assert (webp_encoded.ext, webp_encoded.mime_type, webp_encoded.output_size) == (
+        "webp",
+        "image/webp",
+        "120x120",
+    )
+    assert Image.open(io.BytesIO(webp_encoded.image_bytes)).format == "WEBP"

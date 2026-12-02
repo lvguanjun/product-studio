@@ -181,6 +181,49 @@ def test_create_app_accepts_explicit_image_store(
     assert resp.content == b"injected-bytes"
 
 
+def test_create_app_aligns_output_dir_with_injected_image_store_when_output_dir_omitted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    auth_headers: dict[str, str],
+) -> None:
+    from product_studio.app import create_app
+    from product_studio.storage import ProductImageStore
+
+    cwd_dir = tmp_path / "cwd"
+    cwd_dir.mkdir()
+    monkeypatch.chdir(cwd_dir)
+    monkeypatch.delenv("OUTPUT_DIR", raising=False)
+    monkeypatch.setenv("API_KEY", "sk-aligned-store")
+
+    store_dir = tmp_path / "custom_store_dir"
+    custom_store = ProductImageStore(store_dir)
+
+    app = create_app(image_store=custom_store, load_env=False)
+    client = TestClient(app)
+
+    assert app.state.output_dir == store_dir
+
+    save_resp = client.put(
+        "/api/settings",
+        headers=auth_headers,
+        json={
+            "model": "gpt-image-2.5-sunburst",
+            "quality": "high",
+            "concurrency": 3,
+            "export_size": "800x800",
+            "export_format": "webp",
+        },
+    )
+    assert save_resp.status_code == 200
+
+    bal_resp = client.get("/api/balance", headers=auth_headers)
+    assert bal_resp.status_code == 200
+
+    assert (store_dir / ".settings" / "global_defaults.json").exists()
+    assert any((store_dir / ".balance").glob("*.json"))
+    assert not (cwd_dir / "outputs").exists()
+
+
 def test_create_app_accepts_explicit_upstream_transport(
     tmp_path: Path,
     api_env: dict[str, str],

@@ -17,6 +17,8 @@ from product_studio.generation import (
     UpstreamImageEditRequest,
     UpstreamImageEditResponse,
 )
+from product_studio.image_codec import EncodedProductImage
+from product_studio.settings import ExportFormat, ExportSize
 
 
 def _encode_image(image: Image.Image, fmt: str = "PNG", **kwargs: Any) -> bytes:
@@ -261,9 +263,9 @@ def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
 
     def tracked_postprocess(
         raw_bytes: bytes,
-        export_size: Any = "native",
-        export_format: str = "png",
-    ) -> tuple[bytes, str, str, str]:
+        export_size: ExportSize = "native",
+        export_format: ExportFormat = "png",
+    ) -> EncodedProductImage:
         observed_threads["postprocess"] = threading.get_ident()
         return real_postprocess(
             raw_bytes, export_size=export_size, export_format=export_format

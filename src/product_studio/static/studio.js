@@ -211,10 +211,6 @@ function escapeHtml(str) {
   }[ch]));
 }
 
-function formatUsd(amount, digits = 2) {
-  return BatchController.formatUsd(amount, digits);
-}
-
 function formatResetTime(isoString, timezoneName) {
   if (!isoString) return "-";
   const parsed = new Date(isoString);
@@ -448,12 +444,15 @@ function renderBalancePopover(nextBalance) {
     ["当前账期", `${nextBalance.billing_month} (${nextBalance.timezone || "UTC"})`],
     [
       "本月已用",
-      `${formatUsd(nextBalance.used_usd, 3)} / ${formatUsd(nextBalance.monthly_budget_usd, 2)}`,
+      `${BatchController.formatUsd(nextBalance.used_usd, 3)} / ${BatchController.formatUsd(
+        nextBalance.monthly_budget_usd,
+        2
+      )}`,
     ],
     ["累计调用", `${nextBalance.request_count || 0} 次`],
     [
       "预警 / 禁用阈值",
-      `${formatUsd(nextBalance.warn_threshold_usd, 2)} / ${formatUsd(
+      `${BatchController.formatUsd(nextBalance.warn_threshold_usd, 2)} / ${BatchController.formatUsd(
         nextBalance.disable_threshold_usd,
         2
       )}`,
@@ -461,7 +460,10 @@ function renderBalancePopover(nextBalance) {
     ["下次重置", formatResetTime(nextBalance.next_reset_at, nextBalance.timezone)],
   ];
   if (nextBalance.offset_used_usd > 0) {
-    rows.splice(2, 0, ["外部校准偏移", formatUsd(nextBalance.offset_used_usd, 2)]);
+    rows.splice(2, 0, [
+      "外部校准偏移",
+      BatchController.formatUsd(nextBalance.offset_used_usd, 2),
+    ]);
   }
   listEl.innerHTML = rows
     .map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd>`)
@@ -524,9 +526,9 @@ function renderBalance(nextBalance) {
     return;
   }
 
-  const remaining = formatUsd(nextBalance.remaining_usd, 2);
-  const budget = formatUsd(nextBalance.monthly_budget_usd, 2);
-  const disableThreshold = formatUsd(nextBalance.disable_threshold_usd, 2);
+  const remaining = BatchController.formatUsd(nextBalance.remaining_usd, 2);
+  const budget = BatchController.formatUsd(nextBalance.monthly_budget_usd, 2);
+  const disableThreshold = BatchController.formatUsd(nextBalance.disable_threshold_usd, 2);
 
   if (nextBalance.disabled || nextBalance.status === "disabled") {
     pillEl.className = "pill balance-pill err";
@@ -1043,7 +1045,7 @@ function renderToolbarAndDock(snapshot) {
   const estUsd = snapshot.estimatedBatchCostUsd;
   const estHtml =
     nextChargeCount > 0 && estUsd !== null
-      ? `<span class="estimate-pill" title="按所选模型与画质估算">预计约 ${formatUsd(
+      ? `<span class="estimate-pill" title="按所选模型与画质估算">预计约 ${BatchController.formatUsd(
           estUsd,
           2
         )}（${nextChargeCount} 张）</span>`
@@ -1209,6 +1211,18 @@ async function runSingleItem(uid) {
   await batchController.runItem(uid, { prompt: promptText });
 }
 
+function showBatchCompletionToast(summary) {
+  showToast(
+    summary.stoppedForBalance
+      ? "余额已触及禁用阈值，已停止剩余任务"
+      : `批量完成：成功 ${summary.doneCount}/${summary.totalCount} 张 · 耗时 ${summary.elapsedSec}s · 约 ${BatchController.formatUsd(
+          summary.costUsd,
+          3
+        )}`,
+    { duration: 4200 }
+  );
+}
+
 async function startOrStopBatch() {
   const snap = batchController.getSnapshot();
   if (snap.isBatchRunning) {
@@ -1225,7 +1239,8 @@ async function startOrStopBatch() {
     const { settings } = snap;
     const est = snap.estimatedBatchCostUsd;
     const active = getActivePreset();
-    const costSegment = est !== null ? `预计费用：约 ${formatUsd(est, 2)} · ` : "";
+    const costSegment =
+      est !== null ? `预计费用：约 ${BatchController.formatUsd(est, 2)} · ` : "";
     const confirmed = await openAppDialog({
       title: `重新生成全部 ${snap.counts.total} 张？`,
       message: "将按当前提示词与参数重新调用生图接口并产生费用。",
@@ -1240,15 +1255,7 @@ async function startOrStopBatch() {
 
   const summary = await batchController.runBatch({ prompt: promptText, rerunAll });
   if (summary.skipped) return;
-  showToast(
-    summary.stoppedForBalance
-      ? "余额已触及禁用阈值，已停止剩余任务"
-      : `批量完成：成功 ${summary.doneCount}/${summary.totalCount} 张 · 耗时 ${summary.elapsedSec}s · 约 ${formatUsd(
-          summary.costUsd,
-          3
-        )}`,
-    { duration: 4200 }
-  );
+  showBatchCompletionToast(summary);
 }
 
 async function retryFailedItems() {
@@ -1258,15 +1265,7 @@ async function retryFailedItems() {
   if (!promptText) return;
   const summary = await batchController.runBatch({ prompt: promptText, retryFailedOnly: true });
   if (summary.skipped) return;
-  showToast(
-    summary.stoppedForBalance
-      ? "余额已触及禁用阈值，已停止剩余任务"
-      : `批量完成：成功 ${summary.doneCount}/${summary.totalCount} 张 · 耗时 ${summary.elapsedSec}s · 约 ${formatUsd(
-          summary.costUsd,
-          3
-        )}`,
-    { duration: 4200 }
-  );
+  showBatchCompletionToast(summary);
 }
 
 async function downloadZipByNames(filenames, triggerBtn) {
@@ -1326,11 +1325,17 @@ async function downloadAllZip() {
 
 async function triggerPrimaryExport() {
   toggleExportMenu(false);
+  const fallbackMode = batchController.getSnapshot().toolbarState.exportButton.mode;
   try {
     const result = await batchController.exportPrimary();
     handleExportOutcome(result);
-  } catch {
-    showToast("无法写入所选文件夹，请检查权限或从右侧下拉改用 ZIP", { duration: 4500 });
+  } catch (err) {
+    const mode = (err && err.exportMode) || fallbackMode;
+    if (mode === "folder") {
+      showToast("无法写入所选文件夹，请检查权限或从右侧下拉改用 ZIP", { duration: 4500 });
+    } else {
+      showToast((err && err.message) || "下载 ZIP 失败");
+    }
   }
 }
 

@@ -204,9 +204,6 @@ class BalanceLedger:
     def _bucket_path(self, key_fp: str, billing_month: str) -> Path:
         return self._ledger_dir / f"{key_fp}_{billing_month}.json"
 
-    def _write_bucket(self, path: Path, payload: dict[str, Any]) -> None:
-        atomic_write_json(path, payload)
-
     def _load_or_init_bucket(
         self, key_fp: str, period: BillingPeriod
     ) -> dict[str, Any]:
@@ -256,7 +253,7 @@ class BalanceLedger:
             "tracked_used_usd": tracked_used_usd,
             "entries": entries,
         }
-        self._write_bucket(bucket_path, bucket)
+        atomic_write_json(bucket_path, bucket)
         return bucket
 
     def _build_status(
@@ -373,7 +370,7 @@ class BalanceLedger:
                     }
                 )
                 bucket["tracked_used_usd"] = _sum_entries_cost(entries)
-                self._write_bucket(self._bucket_path(key_fp, period.month), bucket)
+                atomic_write_json(self._bucket_path(key_fp, period.month), bucket)
             return self._build_status(
                 api_key=api_key,
                 config=config,
