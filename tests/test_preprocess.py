@@ -2,21 +2,21 @@ from __future__ import annotations
 
 import base64
 import io
-import json
 import struct
 import threading
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import pillow_heif
 import pytest
-from fastapi.testclient import TestClient
+from conftest import ClientFactory, FakeUpstreamTransport
 from PIL import Image, ImageCms, ImageDraw
 
 from product_studio import image_codec
-from product_studio.balance import BalanceConfig
+from product_studio.generation import (
+    UpstreamImageEditRequest,
+    UpstreamImageEditResponse,
+)
 
 
 def _encode_image(image: Image.Image, fmt: str = "PNG", **kwargs: Any) -> bytes:
@@ -79,94 +79,71 @@ def _assert_swapped_srgb_blue_pixel(
     assert green < 70
 
 
-class _FakeUpstreamResponse:
-    def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
-        self.status_code = status_code
-        self._payload = payload
-        self.text = json.dumps(payload)
-
-    def json(self) -> dict[str, Any]:
-        return self._payload
-
-
 def test_generate_uploads_jpeg_and_ignores_removed_preprocess_toggle_params(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
     output_png = _encode_image(Image.new("RGB", (64, 64), (255, 255, 255)), fmt="PNG")
-    fake_resp = _FakeUpstreamResponse(
-        {"data": [{"b64_json": base64.b64encode(output_png).decode("ascii")}]}
-    )
+    fake_upstream_transport.set_image_response(output_png)
     tall_upload = _encode_image(Image.new("RGB", (1000, 2500), (10, 20, 30)), fmt="PNG")
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=fake_resp,
-    ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("phone.png", tall_upload, "image/png")},
-            data={
-                "prompt": "white background",
-                "auto_crop_screenshot": "true",
-                "max_input_edge": "512",
-                "enhance_small": "true",
-            },
-        )
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("phone.png", tall_upload, "image/png")},
+        data={
+            "prompt": "white background",
+            "auto_crop_screenshot": "true",
+            "max_input_edge": "512",
+            "enhance_small": "true",
+        },
+    )
 
     assert resp.status_code == 200
-    assert mock_post.await_args is not None
-    uploaded_file = mock_post.await_args.kwargs["files"]["image"]
-    filename, file_bytes, mime_type = uploaded_file
-    assert filename == "input.jpg"
-    assert mime_type == "image/jpeg"
-    uploaded_image = Image.open(io.BytesIO(file_bytes))
+    assert fake_upstream_transport.call_count == 1
+    sent = fake_upstream_transport.requests[0]
+    assert sent.image_filename == "input.jpg"
+    assert sent.image_mime_type == "image/jpeg"
+    uploaded_image = Image.open(io.BytesIO(sent.image_bytes))
     assert uploaded_image.format == "JPEG"
     assert uploaded_image.size == (819, 2048)
 
 
 def test_generate_accepts_heic_source_image_and_exports_standard_format(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
     output_png = _encode_image(Image.new("RGB", (64, 64), (255, 255, 255)), fmt="PNG")
-    fake_resp = _FakeUpstreamResponse(
-        {"data": [{"b64_json": base64.b64encode(output_png).decode("ascii")}]}
-    )
+    fake_upstream_transport.set_image_response(output_png)
     heic_source_image = _encode_heif(Image.new("RGB", (2400, 1200), (40, 80, 160)))
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=fake_resp,
-    ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("IMG_0012.HEIC", heic_source_image, "")},
-            data={"prompt": "white background", "export_format": "png"},
-        )
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("IMG_0012.HEIC", heic_source_image, "")},
+        data={"prompt": "white background", "export_format": "png"},
+    )
 
     assert resp.status_code == 200
     body = resp.json()
     assert body["export_filename"] == "IMG_0012_white.png"
     assert body["mime"] == "image/png"
-    assert mock_post.await_args is not None
-    filename, file_bytes, mime_type = mock_post.await_args.kwargs["files"]["image"]
-    assert filename == "input.jpg"
-    assert mime_type == "image/jpeg"
-    uploaded_image = Image.open(io.BytesIO(file_bytes))
+    assert fake_upstream_transport.call_count == 1
+    sent = fake_upstream_transport.requests[0]
+    assert sent.image_filename == "input.jpg"
+    assert sent.image_mime_type == "image/jpeg"
+    uploaded_image = Image.open(io.BytesIO(sent.image_bytes))
     assert uploaded_image.format == "JPEG"
     assert uploaded_image.size == (2048, 1024)
 
 
 def test_preview_endpoint_transcodes_heic_statelessly_with_1200px_cap_and_srgb(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     tmp_path: Path,
 ) -> None:
     client = make_client(None)
@@ -204,7 +181,7 @@ def test_preview_endpoint_transcodes_heic_statelessly_with_1200px_cap_and_srgb(
 
 def test_preview_endpoint_rejects_empty_and_corrupt_source_images(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
 ) -> None:
     client = make_client(None)
 
@@ -225,7 +202,7 @@ def test_preview_endpoint_rejects_empty_and_corrupt_source_images(
 
 def test_preview_endpoint_requires_basic_auth_when_access_key_is_set(
     monkeypatch: pytest.MonkeyPatch,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
 ) -> None:
     monkeypatch.setenv("ACCESS_KEY", "secret-preview-key")
     client = make_client(None)
@@ -249,13 +226,15 @@ def test_preview_endpoint_requires_basic_auth_when_access_key_is_set(
 
 def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     client = make_client(None)
     output_png = _encode_image(Image.new("RGB", (64, 64), (255, 255, 255)), fmt="PNG")
-    fake_resp = _FakeUpstreamResponse(
-        {"data": [{"b64_json": base64.b64encode(output_png).decode("ascii")}]}
+    fake_resp = UpstreamImageEditResponse(
+        status_code=200,
+        payload={"data": [{"b64_json": base64.b64encode(output_png).decode("ascii")}]},
     )
     source_png = _encode_image(Image.new("RGB", (64, 64), (30, 60, 90)), fmt="PNG")
 
@@ -265,7 +244,9 @@ def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
     real_preview = image_codec.render_source_preview
     real_postprocess = image_codec.postprocess_product_image
 
-    async def fake_post(*args: Any, **kwargs: Any) -> _FakeUpstreamResponse:
+    async def fake_dispatch(
+        _request: UpstreamImageEditRequest,
+    ) -> UpstreamImageEditResponse:
         nonlocal event_loop_thread_id
         event_loop_thread_id = threading.get_ident()
         return fake_resp
@@ -289,17 +270,15 @@ def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
         )
 
     monkeypatch.setattr(
-        "product_studio.app.preprocess_source_image", tracked_preprocess
+        "product_studio.generation.preprocess_source_image", tracked_preprocess
     )
     monkeypatch.setattr("product_studio.app.render_source_preview", tracked_preview)
     monkeypatch.setattr(
-        "product_studio.app.postprocess_product_image", tracked_postprocess
+        "product_studio.generation.postprocess_product_image", tracked_postprocess
     )
+    fake_upstream_transport.set_handler(fake_dispatch)
 
-    with (
-        client,
-        patch("product_studio.app.httpx.AsyncClient.post", side_effect=fake_post),
-    ):
+    with client:
         generate_resp = client.post(
             "/api/generate",
             headers=api_env,
@@ -322,41 +301,27 @@ def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
 
 def test_generate_defaults_upstream_size_to_auto_and_aligns_cropped_square_product_image(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
     upstream_image = Image.new("RGB", (200, 400), (254, 254, 254))
     ImageDraw.Draw(upstream_image).rectangle((80, 60, 199, 340), fill=(45, 55, 65))
-    fake_resp = _FakeUpstreamResponse(
-        {
-            "data": [
-                {
-                    "b64_json": base64.b64encode(
-                        _encode_image(upstream_image, fmt="PNG")
-                    ).decode("ascii")
-                }
-            ]
-        }
-    )
+    fake_upstream_transport.set_image_response(_encode_image(upstream_image, fmt="PNG"))
     source_image_bytes = _encode_image(
         Image.new("RGB", (200, 400), (180, 160, 140)), fmt="PNG"
     )
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=fake_resp,
-    ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("cropped_portrait.png", source_image_bytes, "image/png")},
-            data={"prompt": "white background", "export_size": "1000x1000"},
-        )
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("cropped_portrait.png", source_image_bytes, "image/png")},
+        data={"prompt": "white background", "export_size": "1000x1000"},
+    )
 
     assert resp.status_code == 200
-    assert mock_post.await_args is not None
-    assert mock_post.await_args.kwargs["data"]["size"] == "auto"
+    assert fake_upstream_transport.call_count == 1
+    assert fake_upstream_transport.requests[0].size == "auto"
 
     body = resp.json()
     assert body["output_size"] == "1000x1000"

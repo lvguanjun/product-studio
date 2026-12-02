@@ -179,3 +179,54 @@ def test_create_app_accepts_explicit_image_store(
     resp = client.get("/api/outputs/a1b2c3d4e5f6_item_white.png", headers=auth_headers)
     assert resp.status_code == 200
     assert resp.content == b"injected-bytes"
+
+
+def test_create_app_accepts_explicit_upstream_transport(
+    tmp_path: Path,
+    api_env: dict[str, str],
+) -> None:
+    import io
+
+    from conftest import FakeUpstreamTransport
+    from PIL import Image
+
+    from product_studio.app import create_app
+
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (255, 255, 255)).save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+
+    transport = FakeUpstreamTransport()
+    transport.set_image_response(png_bytes)
+
+    app = create_app(
+        output_dir=tmp_path / "out",
+        upstream_transport=transport,
+        load_env=False,
+    )
+    client = TestClient(app)
+
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("box.png", png_bytes, "image/png")},
+        data={"prompt": "white background"},
+    )
+    assert resp.status_code == 200
+    assert transport.call_count == 1
+
+    from product_studio.app import get_upstream_transport
+
+    override_transport = FakeUpstreamTransport()
+    override_transport.set_image_response(png_bytes)
+    app.dependency_overrides[get_upstream_transport] = lambda: override_transport
+
+    override_resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("box2.png", png_bytes, "image/png")},
+        data={"prompt": "white background"},
+    )
+    assert override_resp.status_code == 200
+    assert transport.call_count == 1
+    assert override_transport.call_count == 1
