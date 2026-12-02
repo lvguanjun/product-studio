@@ -3,34 +3,23 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import pytest
+from conftest import FakeUpstreamTransport
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from product_studio.app import create_app
 from product_studio.balance import BalanceConfig, BalanceLedger
+from product_studio.generation import UpstreamImageEditResponse
 from product_studio.upstream_gate import (
     GateQueueTimeoutError,
     UpstreamGate,
     UpstreamGateConfig,
     load_upstream_gate_config_from_env,
 )
-
-
-@dataclass
-class _FakeResponse:
-    status_code: int = 200
-    headers: dict[str, str] = field(default_factory=dict)
-    payload: dict[str, Any] = field(default_factory=dict)
-    text: str = ""
-
-    def json(self) -> dict[str, Any]:
-        return self.payload
 
 
 def test_load_upstream_gate_config_defaults_and_env_overrides(
@@ -93,7 +82,7 @@ def test_gate_enforces_global_concurrency_cap_and_releases_on_error() -> None:
         release_first_wave = asyncio.Event()
         entered_two = asyncio.Event()
 
-        async def dispatch(index: int) -> _FakeResponse:
+        async def dispatch(index: int) -> UpstreamImageEditResponse:
             nonlocal in_flight, peak_in_flight
             in_flight += 1
             peak_in_flight = max(peak_in_flight, in_flight)
@@ -104,7 +93,9 @@ def test_gate_enforces_global_concurrency_cap_and_releases_on_error() -> None:
                     await release_first_wave.wait()
                 if index == 1:
                     raise RuntimeError("boom")
-                return _FakeResponse(status_code=200, payload={"index": index})
+                return UpstreamImageEditResponse(
+                    status_code=200, payload={"index": index}
+                )
             finally:
                 in_flight -= 1
 
@@ -123,7 +114,9 @@ def test_gate_enforces_global_concurrency_cap_and_releases_on_error() -> None:
         assert in_flight == 0
         assert isinstance(results[1], RuntimeError)
         assert [
-            res.payload["index"] for res in results if isinstance(res, _FakeResponse)
+            res.payload["index"]
+            for res in results
+            if isinstance(res, UpstreamImageEditResponse)
         ] == [0, 2, 3]
 
     asyncio.run(scenario())
@@ -153,9 +146,9 @@ def test_gate_enforces_sliding_window_ipm_and_allows_zero_to_disable() -> None:
         )
         dispatched_at: list[float] = []
 
-        async def dispatch() -> _FakeResponse:
+        async def dispatch() -> UpstreamImageEditResponse:
             dispatched_at.append(clock.now)
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         await gate.execute(dispatch)
         clock.now += 10.0
@@ -173,7 +166,9 @@ def test_gate_enforces_sliding_window_ipm_and_allows_zero_to_disable() -> None:
             sleep_fn=disabled_clock.sleep,
         )
         for _ in range(5):
-            await unlimited_gate.execute(lambda: asyncio.sleep(0, _FakeResponse()))
+            await unlimited_gate.execute(
+                lambda: asyncio.sleep(0, UpstreamImageEditResponse())
+            )
         assert disabled_clock.sleeps == []
 
     asyncio.run(scenario())
@@ -197,21 +192,23 @@ def test_gate_retries_429_and_503_honoring_headers_and_capped_backoff() -> None:
         )
         responses = iter(
             [
-                _FakeResponse(status_code=429, headers={"Retry-After": "7"}),
-                _FakeResponse(
+                UpstreamImageEditResponse(
+                    status_code=429, headers={"Retry-After": "7"}
+                ),
+                UpstreamImageEditResponse(
                     status_code=503,
                     headers={"x-ratelimit-reset-requests": "1m5s"},
                 ),
-                _FakeResponse(
+                UpstreamImageEditResponse(
                     status_code=429,
                     headers={"Retry-After": "Tue, 14 Nov 2023 22:13:32 GMT"},
                 ),
-                _FakeResponse(status_code=200, payload={"ok": True}),
+                UpstreamImageEditResponse(status_code=200, payload={"ok": True}),
             ]
         )
         calls = 0
 
-        async def dispatch() -> _FakeResponse:
+        async def dispatch() -> UpstreamImageEditResponse:
             nonlocal calls
             calls += 1
             return next(responses)
@@ -245,10 +242,10 @@ def test_gate_falls_back_to_jittered_exponential_backoff_and_stops_at_max_retrie
         )
         attempts = 0
 
-        async def dispatch() -> _FakeResponse:
+        async def dispatch() -> UpstreamImageEditResponse:
             nonlocal attempts
             attempts += 1
-            return _FakeResponse(status_code=429, text="rate limited")
+            return UpstreamImageEditResponse(status_code=429, text="rate limited")
 
         result = await gate.execute(dispatch)
         assert result.status_code == 429
@@ -270,7 +267,7 @@ def test_gate_falls_back_to_jittered_exponential_backoff_and_stops_at_max_retrie
             jitter_fn=lambda: 0.0,
         )
         res = await capped_gate.execute(
-            lambda: asyncio.sleep(0, _FakeResponse(status_code=429))
+            lambda: asyncio.sleep(0, UpstreamImageEditResponse(status_code=429))
         )
         assert res.status_code == 429
         assert capped_clock.sleeps == [2.0, 4.0, 8.0, 10.0, 10.0]
@@ -298,9 +295,11 @@ def test_ipm_timestamp_recorded_after_before_dispatch_and_included_in_retry_afte
         def slow_before_dispatch() -> None:
             clock.now += 3.0
 
-        async def dispatch_429() -> _FakeResponse:
+        async def dispatch_429() -> UpstreamImageEditResponse:
             dispatched_at.append(clock.now)
-            return _FakeResponse(status_code=429, headers={"Retry-After": "2"})
+            return UpstreamImageEditResponse(
+                status_code=429, headers={"Retry-After": "2"}
+            )
 
         resp = await gate.execute(dispatch_429, before_dispatch=slow_before_dispatch)
         # Dispatched at 103.0 -> local 1 IPM window requires 60s wait even though header says 2s
@@ -308,7 +307,7 @@ def test_ipm_timestamp_recorded_after_before_dispatch_and_included_in_retry_afte
         assert gate.retry_after_seconds_for(resp) == 60
 
         clock.now += 57.0  # 160.0 -> still 3s left in IPM window from 103.0
-        await gate.execute(lambda: asyncio.sleep(0, _FakeResponse(200)))
+        await gate.execute(lambda: asyncio.sleep(0, UpstreamImageEditResponse(200)))
         assert clock.sleeps == [3.0]
 
     asyncio.run(scenario())
@@ -331,16 +330,16 @@ def test_gate_rejects_dispatch_when_semaphore_wait_overshoots_budget() -> None:
         release = asyncio.Event()
         second_dispatched = False
 
-        async def hold_slot() -> _FakeResponse:
+        async def hold_slot() -> UpstreamImageEditResponse:
             entered.set()
             await release.wait()
             clock.now += 6.0
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
-        async def second_call() -> _FakeResponse:
+        async def second_call() -> UpstreamImageEditResponse:
             nonlocal second_dispatched
             second_dispatched = True
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         first = asyncio.create_task(gate.execute(hold_slot))
         await entered.wait()
@@ -368,16 +367,18 @@ def test_shared_cooldown_pauses_other_callers_until_expiry() -> None:
         dispatch_times: list[tuple[str, float]] = []
         first_hit_429 = asyncio.Event()
 
-        async def dispatch_a() -> _FakeResponse:
+        async def dispatch_a() -> UpstreamImageEditResponse:
             dispatch_times.append(("A", clock.now))
             if len([tag for tag, _ in dispatch_times if tag == "A"]) == 1:
                 first_hit_429.set()
-                return _FakeResponse(status_code=429, headers={"Retry-After": "10"})
-            return _FakeResponse(status_code=200)
+                return UpstreamImageEditResponse(
+                    status_code=429, headers={"Retry-After": "10"}
+                )
+            return UpstreamImageEditResponse(status_code=200)
 
-        async def dispatch_b() -> _FakeResponse:
+        async def dispatch_b() -> UpstreamImageEditResponse:
             dispatch_times.append(("B", clock.now))
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         task_a = asyncio.create_task(gate.execute(dispatch_a))
         await first_hit_429.wait()
@@ -404,10 +405,10 @@ def test_insufficient_quota_429_fails_fast_without_retry_or_shared_cooldown() ->
         )
         calls = 0
 
-        async def quota_dispatch() -> _FakeResponse:
+        async def quota_dispatch() -> UpstreamImageEditResponse:
             nonlocal calls
             calls += 1
-            return _FakeResponse(
+            return UpstreamImageEditResponse(
                 status_code=429,
                 headers={"Retry-After": "20"},
                 payload={
@@ -426,7 +427,9 @@ def test_insufficient_quota_429_fails_fast_without_retry_or_shared_cooldown() ->
         assert clock.sleeps == []
 
         # Subsequent caller should not be paused by any shared cooldown
-        followup = await gate.execute(lambda: asyncio.sleep(0, _FakeResponse(200)))
+        followup = await gate.execute(
+            lambda: asyncio.sleep(0, UpstreamImageEditResponse(200))
+        )
         assert followup.status_code == 200
         assert clock.sleeps == []
 
@@ -444,10 +447,12 @@ def test_ambiguous_server_errors_do_not_retry(status_code: int) -> None:
         )
         calls = 0
 
-        async def dispatch() -> _FakeResponse:
+        async def dispatch() -> UpstreamImageEditResponse:
             nonlocal calls
             calls += 1
-            return _FakeResponse(status_code=status_code, text="upstream error")
+            return UpstreamImageEditResponse(
+                status_code=status_code, text="upstream error"
+            )
 
         resp = await gate.execute(dispatch)
         assert resp.status_code == status_code
@@ -477,9 +482,9 @@ def test_queue_timeout_caps_wait_time_but_excludes_upstream_generation_duration(
 
         # First request takes 40s in upstream generation (> queue_timeout_seconds=25s)
         # and succeeds because upstream latency is excluded from queue wait budget.
-        async def slow_upstream() -> _FakeResponse:
+        async def slow_upstream() -> UpstreamImageEditResponse:
             clock.now += 40.0
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         ok = await gate.execute(slow_upstream)
         assert ok.status_code == 200
@@ -488,10 +493,12 @@ def test_queue_timeout_caps_wait_time_but_excludes_upstream_generation_duration(
         # Then gets 429 Retry-After: 10 -> total wait 30s > 25s -> raises GateQueueTimeoutError
         calls = 0
 
-        async def hit_429() -> _FakeResponse:
+        async def hit_429() -> UpstreamImageEditResponse:
             nonlocal calls
             calls += 1
-            return _FakeResponse(status_code=429, headers={"Retry-After": "10"})
+            return UpstreamImageEditResponse(
+                status_code=429, headers={"Retry-After": "10"}
+            )
 
         with pytest.raises(GateQueueTimeoutError) as exc_info:
             await gate.execute(hit_429)
@@ -514,21 +521,21 @@ def test_before_dispatch_runs_after_acquiring_slot_and_skips_upstream_on_abort()
         balance_exhausted = False
         dispatched: list[str] = []
 
-        async def first_dispatch() -> _FakeResponse:
+        async def first_dispatch() -> UpstreamImageEditResponse:
             nonlocal balance_exhausted
             dispatched.append("first")
             slot_busy.set()
             await release_first.wait()
             balance_exhausted = True
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         def check_balance() -> None:
             if balance_exhausted:
                 raise ValueError("balance exhausted")
 
-        async def second_dispatch() -> _FakeResponse:
+        async def second_dispatch() -> UpstreamImageEditResponse:
             dispatched.append("second")
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         first_task = asyncio.create_task(gate.execute(first_dispatch))
         await slot_busy.wait()
@@ -559,15 +566,15 @@ def test_semaphore_wait_timeout_raises_queue_timeout() -> None:
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def hold_slot() -> _FakeResponse:
+        async def hold_slot() -> UpstreamImageEditResponse:
             entered.set()
             await release.wait()
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
         holder = asyncio.create_task(gate.execute(hold_slot))
         await entered.wait()
         with pytest.raises(GateQueueTimeoutError):
-            await gate.execute(lambda: asyncio.sleep(0, _FakeResponse(200)))
+            await gate.execute(lambda: asyncio.sleep(0, UpstreamImageEditResponse(200)))
         release.set()
         assert (await holder).status_code == 200
 
@@ -605,36 +612,37 @@ def test_generate_endpoint_retries_429_and_succeeds(
         sleep_fn=clock.sleep,
         jitter_fn=lambda: 0.0,
     )
-    app = create_app(output_dir=tmp_path, upstream_gate=gate, load_env=False)
-    client = TestClient(app)
     fake_png_b64 = base64.b64encode(_make_png_bytes((255, 255, 255))).decode("ascii")
-    responses = [
-        _FakeResponse(
-            status_code=429,
-            headers={"Retry-After": "3"},
-            payload={
-                "error": {
-                    "message": "Rate limit reached",
-                    "code": "rate_limit_exceeded",
-                }
-            },
-            text="rate limit",
-        ),
-        _FakeResponse(
-            status_code=200,
-            payload={"data": [{"b64_json": fake_png_b64}]},
-        ),
-    ]
-
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        side_effect=responses,
-    ) as mock_post:
-        resp = _post_generate(client, api_env)
+    transport = FakeUpstreamTransport(
+        [
+            UpstreamImageEditResponse(
+                status_code=429,
+                headers={"Retry-After": "3"},
+                payload={
+                    "error": {
+                        "message": "Rate limit reached",
+                        "code": "rate_limit_exceeded",
+                    }
+                },
+                text="rate limit",
+            ),
+            UpstreamImageEditResponse(
+                status_code=200,
+                payload={"data": [{"b64_json": fake_png_b64}]},
+            ),
+        ]
+    )
+    app = create_app(
+        output_dir=tmp_path,
+        upstream_gate=gate,
+        upstream_transport=transport,
+        load_env=False,
+    )
+    client = TestClient(app)
+    resp = _post_generate(client, api_env)
 
     assert resp.status_code == 200
-    assert mock_post.await_count == 2
+    assert transport.call_count == 2
     assert clock.sleeps == [3.0]
 
 
@@ -649,51 +657,46 @@ def test_generate_endpoint_returns_retry_after_when_429_exhausted_and_fast_fails
         sleep_fn=clock.sleep,
         jitter_fn=lambda: 0.0,
     )
-    app = create_app(output_dir=tmp_path, upstream_gate=gate, load_env=False)
+    transport = FakeUpstreamTransport()
+    app = create_app(
+        output_dir=tmp_path,
+        upstream_gate=gate,
+        upstream_transport=transport,
+        load_env=False,
+    )
     client = TestClient(app)
 
-    rate_limited = _FakeResponse(
+    transport.set_response(
+        {"error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}},
         status_code=429,
         headers={"Retry-After": "9"},
-        payload={
-            "error": {"message": "Rate limit reached", "code": "rate_limit_exceeded"}
-        },
         text="rate limit",
     )
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=rate_limited,
-    ) as mock_post:
-        resp = _post_generate(client, api_env)
+    resp = _post_generate(client, api_env)
 
     assert resp.status_code == 429
-    assert mock_post.await_count == 2
+    assert transport.call_count == 2
     assert resp.headers.get("retry-after") == "9"
     assert resp.json()["code"] == "UPSTREAM_RATE_LIMITED"
 
-    quota_error = _FakeResponse(
-        status_code=429,
-        headers={"Retry-After": "12"},
-        payload={
+    transport.reset()
+    transport.set_response(
+        {
             "error": {
                 "message": "Billing limit reached",
                 "code": "insufficient_quota",
             }
         },
+        status_code=429,
+        headers={"Retry-After": "12"},
         text="Billing limit reached",
     )
     # Reset cooldown window by advancing fake clock
     clock.now += 20.0
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=quota_error,
-    ) as mock_quota_post:
-        quota_resp = _post_generate(client, api_env)
+    quota_resp = _post_generate(client, api_env)
 
     assert quota_resp.status_code == 429
-    assert mock_quota_post.await_count == 1
+    assert transport.call_count == 1
     assert "retry-after" not in quota_resp.headers
     assert quota_resp.json()["code"] == "INSUFFICIENT_QUOTA"
 
@@ -720,24 +723,22 @@ def test_generate_endpoint_rechecks_balance_after_acquiring_gate_slot(
     gate = UpstreamGate(
         UpstreamGateConfig(max_concurrency=1, ipm_limit=0, max_retries=0)
     )
+    transport = FakeUpstreamTransport()
     app = create_app(
         output_dir=tmp_path,
         ledger=ledger,
         upstream_gate=gate,
+        upstream_transport=transport,
         load_env=False,
     )
     client = TestClient(app)
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-    ) as mock_post:
-        resp = _post_generate(client, api_env)
+    resp = _post_generate(client, api_env)
 
     assert resp.status_code == 402
     assert resp.json()["code"] == "BALANCE_BELOW_THRESHOLD"
     assert checks == 2
-    mock_post.assert_not_awaited()
+    assert transport.call_count == 0
 
 
 def test_generate_endpoint_returns_429_with_retry_after_on_queue_timeout(
@@ -755,27 +756,25 @@ def test_generate_endpoint_returns_429_with_retry_after_on_queue_timeout(
         clock=clock.monotonic,
         sleep_fn=clock.sleep,
     )
-    app = create_app(output_dir=tmp_path, upstream_gate=gate, load_env=False)
+    transport = FakeUpstreamTransport()
+    transport.set_image_response(_make_png_bytes((255, 255, 255)))
+    app = create_app(
+        output_dir=tmp_path,
+        upstream_gate=gate,
+        upstream_transport=transport,
+        load_env=False,
+    )
     client = TestClient(app)
-    fake_png_b64 = base64.b64encode(_make_png_bytes((255, 255, 255))).decode("ascii")
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=_FakeResponse(
-            status_code=200,
-            payload={"data": [{"b64_json": fake_png_b64}]},
-        ),
-    ) as mock_post:
-        first = _post_generate(client, api_env)
-        assert first.status_code == 200
+    first = _post_generate(client, api_env)
+    assert first.status_code == 200
 
-        second = _post_generate(client, api_env, filename="cup2.png")
+    second = _post_generate(client, api_env, filename="cup2.png")
 
     assert second.status_code == 429
     assert second.json()["code"] == "UPSTREAM_QUEUE_TIMEOUT"
     assert int(second.headers["retry-after"]) == 60
-    assert mock_post.await_count == 1
+    assert transport.call_count == 1
 
 
 def test_retry_after_hint_uses_remaining_cooldown_without_reapplying_elapsed_header() -> (
@@ -790,7 +789,10 @@ def test_retry_after_hint_uses_remaining_cooldown_without_reapplying_elapsed_hea
         )
         resp = await gate.execute(
             lambda: asyncio.sleep(
-                0, _FakeResponse(status_code=429, headers={"Retry-After": "9"})
+                0,
+                UpstreamImageEditResponse(
+                    status_code=429, headers={"Retry-After": "9"}
+                ),
             )
         )
         clock.now += 8.0
@@ -799,12 +801,15 @@ def test_retry_after_hint_uses_remaining_cooldown_without_reapplying_elapsed_hea
         clock.now += 5.0
         zero_resp = await gate.execute(
             lambda: asyncio.sleep(
-                0, _FakeResponse(status_code=429, headers={"Retry-After": "0"})
+                0,
+                UpstreamImageEditResponse(
+                    status_code=429, headers={"Retry-After": "0"}
+                ),
             )
         )
         assert gate.retry_after_seconds_for(zero_resp) == 0
 
-        unrelated_header_resp = _FakeResponse(
+        unrelated_header_resp = UpstreamImageEditResponse(
             status_code=429, headers={"Content-Type": "application/json"}
         )
         assert gate.retry_after_seconds_for(unrelated_header_resp) is None
@@ -822,12 +827,12 @@ def test_charge_is_recorded_before_gate_slot_is_released() -> None:
         first_entered = asyncio.Event()
         release_first = asyncio.Event()
 
-        async def first_dispatch() -> _FakeResponse:
+        async def first_dispatch() -> UpstreamImageEditResponse:
             first_entered.set()
             await release_first.wait()
-            return _FakeResponse(status_code=200)
+            return UpstreamImageEditResponse(status_code=200)
 
-        def record_charge(_resp: _FakeResponse) -> None:
+        def record_charge(_resp: UpstreamImageEditResponse) -> None:
             nonlocal charged
             charged = True
 
@@ -841,7 +846,7 @@ def test_charge_is_recorded_before_gate_slot_is_released() -> None:
         await first_entered.wait()
         second_task = asyncio.create_task(
             gate.execute(
-                lambda: asyncio.sleep(0, _FakeResponse(200)),
+                lambda: asyncio.sleep(0, UpstreamImageEditResponse(200)),
                 before_dispatch=second_before_dispatch,
             )
         )

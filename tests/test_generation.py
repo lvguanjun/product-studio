@@ -1,0 +1,599 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from conftest import ClientFactory, FakeUpstreamTransport
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from product_studio import image_codec
+from product_studio.balance import BalanceConfig, BalanceLedger
+from product_studio.generation import (
+    UPSTREAM_TIMEOUT_SECONDS,
+    ApiNotConfiguredError,
+    BalanceThresholdExceededError,
+    GatewayConfig,
+    GenerationRequest,
+    HttpxUpstreamImageTransport,
+    InsufficientQuotaError,
+    InvalidSourceImageError,
+    ProductImageGenerator,
+    UpstreamGatewayError,
+    UpstreamImageEditRequest,
+    UpstreamImageEditResponse,
+    UpstreamQueueTimeoutError,
+    UpstreamRateLimitedError,
+    UpstreamRequestTimeoutError,
+    UpstreamTimeoutError,
+)
+from product_studio.storage import ProductImageStore
+from product_studio.upstream_gate import UpstreamGate, UpstreamGateConfig
+
+
+def _encode_png(
+    size: tuple[int, int] = (64, 64), color: tuple[int, int, int] = (200, 40, 40)
+) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+@pytest.mark.anyio
+async def test_generator_runs_full_product_image_pipeline_and_persists_output(
+    tmp_path: Path,
+) -> None:
+    fixed_now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    image_store = ProductImageStore(tmp_path)
+    ledger = BalanceLedger(
+        tmp_path,
+        image_store=image_store,
+        config_loader=lambda: BalanceConfig(monthly_budget_usd=25.0),
+        now_fn=lambda: fixed_now,
+    )
+    gate = UpstreamGate(
+        UpstreamGateConfig(max_concurrency=2, ipm_limit=0, max_retries=0)
+    )
+    output_png = _encode_png((64, 64), (255, 255, 255))
+    usage: dict[str, Any] = {
+        "input_tokens": 1067,
+        "input_tokens_details": {"image_tokens": 928, "text_tokens": 139},
+        "output_tokens": 439,
+        "output_tokens_details": {"image_tokens": 439, "text_tokens": 0},
+        "total_tokens": 1506,
+    }
+    transport = FakeUpstreamTransport()
+    transport.set_image_response(output_png, usage=usage)
+    generator = ProductImageGenerator(
+        image_store=image_store,
+        ledger=ledger,
+        upstream_gate=gate,
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(
+            api_key="sk-test-key",
+            base_url="https://gateway.example/v1",
+            cf_aig_token="cf-token-123",
+        ),
+    )
+
+    result = await generator.generate(
+        GenerationRequest(
+            source_bytes=_encode_png((100, 80), (20, 40, 60)),
+            source_filename="SKU-01.png",
+            prompt="  pure white background  ",
+            model="gpt-image-2.5-sunburst",
+            quality="medium",
+            size="auto",
+            export_size="800x800",
+            export_format="png",
+        )
+    )
+
+    assert len(transport.requests) == 1
+    sent = transport.requests[0]
+    assert sent.endpoint_url == "https://gateway.example/v1/images/edits"
+    assert sent.prompt == "pure white background"
+    assert sent.model == "gpt-image-2.5-sunburst"
+    assert sent.quality == "medium"
+    assert sent.size == "auto"
+    assert sent.output_format == "png"
+    assert sent.build_headers()["Authorization"] == "Bearer sk-test-key"
+    assert sent.build_headers()["cf-aig-authorization"] == "Bearer cf-token-123"
+
+    payload = result.to_response_payload()
+    assert payload["export_filename"] == "SKU-01_white.png"
+    assert payload["output_size"] == "800x800"
+    assert payload["cost_usd"] == pytest.approx(0.021289, abs=1e-6)
+    assert payload["cost_source"] == "usage"
+    assert payload["balance"]["used_usd"] == pytest.approx(0.021289, abs=1e-6)
+    assert (tmp_path / payload["filename"]).is_file()
+    persisted = json.loads(
+        (tmp_path / f"{payload['id']}.json").read_text(encoding="utf-8")
+    )
+    assert persisted["export_filename"] == "SKU-01_white.png"
+
+
+class _FakeClock:
+    def __init__(self, initial: float = 0.0) -> None:
+        self.now = initial
+        self.sleeps: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+
+def _make_request(
+    *,
+    source_bytes: bytes | None = None,
+    source_filename: str = "item.png",
+) -> GenerationRequest:
+    return GenerationRequest(
+        source_bytes=(
+            _encode_png((64, 64), (30, 50, 70))
+            if source_bytes is None
+            else source_bytes
+        ),
+        source_filename=source_filename,
+        prompt="white background",
+        model="gpt-image-2.5-sunburst",
+        quality="medium",
+        size="auto",
+        export_size="1000x1000",
+        export_format="png",
+    )
+
+
+@pytest.mark.anyio
+async def test_generator_rejects_missing_api_key_before_transport(
+    tmp_path: Path,
+) -> None:
+    transport = FakeUpstreamTransport()
+    generator = ProductImageGenerator(
+        image_store=ProductImageStore(tmp_path),
+        ledger=BalanceLedger(tmp_path),
+        upstream_gate=UpstreamGate(UpstreamGateConfig(max_concurrency=1, ipm_limit=0)),
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(api_key=""),
+    )
+
+    with pytest.raises(ApiNotConfiguredError) as exc_info:
+        await generator.generate(_make_request())
+
+    assert exc_info.value.status_code == 500
+    assert transport.requests == []
+
+
+@pytest.mark.anyio
+async def test_generator_rejects_empty_and_corrupt_source_images(
+    tmp_path: Path,
+) -> None:
+    transport = FakeUpstreamTransport()
+    generator = ProductImageGenerator(
+        image_store=ProductImageStore(tmp_path),
+        ledger=BalanceLedger(
+            tmp_path, config_loader=lambda: BalanceConfig(monthly_budget_usd=25.0)
+        ),
+        upstream_gate=UpstreamGate(UpstreamGateConfig(max_concurrency=1, ipm_limit=0)),
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(api_key="sk-test"),
+    )
+
+    with pytest.raises(InvalidSourceImageError) as empty_exc:
+        await generator.generate(_make_request(source_bytes=b""))
+    assert empty_exc.value.status_code == 400
+
+    with pytest.raises(InvalidSourceImageError) as corrupt_exc:
+        await generator.generate(_make_request(source_bytes=b"not-an-image"))
+    assert corrupt_exc.value.status_code == 400
+    assert transport.requests == []
+
+
+@pytest.mark.anyio
+async def test_generator_enforces_balance_precheck_and_under_slot_recheck(
+    tmp_path: Path,
+) -> None:
+    transport = FakeUpstreamTransport()
+    disabled_generator = ProductImageGenerator(
+        image_store=ProductImageStore(tmp_path),
+        ledger=BalanceLedger(
+            tmp_path,
+            config_loader=lambda: BalanceConfig(
+                monthly_budget_usd=25.0,
+                disable_threshold_usd=1.0,
+                used_offset_usd=24.2,
+            ),
+        ),
+        upstream_gate=UpstreamGate(UpstreamGateConfig(max_concurrency=1, ipm_limit=0)),
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(api_key="sk-test"),
+    )
+
+    with pytest.raises(BalanceThresholdExceededError) as pre_exc:
+        await disabled_generator.generate(_make_request())
+    assert pre_exc.value.status_code == 402
+    assert pre_exc.value.code == "BALANCE_BELOW_THRESHOLD"
+    assert transport.requests == []
+
+    checks = 0
+
+    def flip_below_threshold() -> BalanceConfig:
+        nonlocal checks
+        checks += 1
+        return BalanceConfig(
+            monthly_budget_usd=25.0,
+            disable_threshold_usd=1.0,
+            used_offset_usd=0.0 if checks == 1 else 24.5,
+        )
+
+    recheck_generator = ProductImageGenerator(
+        image_store=ProductImageStore(tmp_path),
+        ledger=BalanceLedger(tmp_path, config_loader=flip_below_threshold),
+        upstream_gate=UpstreamGate(UpstreamGateConfig(max_concurrency=1, ipm_limit=0)),
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(api_key="sk-test"),
+    )
+
+    with pytest.raises(BalanceThresholdExceededError) as recheck_exc:
+        await recheck_generator.generate(_make_request())
+    assert recheck_exc.value.status_code == 402
+    assert checks == 2
+    assert transport.requests == []
+
+
+@pytest.mark.anyio
+async def test_generator_records_charge_before_releasing_gate_slot(
+    tmp_path: Path,
+) -> None:
+    fixed_now = datetime(2026, 11, 26, 12, 0, tzinfo=UTC)
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    output_png_b64 = base64.b64encode(_encode_png((32, 32), (255, 255, 255))).decode(
+        "ascii"
+    )
+    success_resp = UpstreamImageEditResponse(
+        status_code=200,
+        payload={"data": [{"b64_json": output_png_b64}], "usage": {}},
+    )
+
+    async def blocking_first(
+        _request: UpstreamImageEditRequest,
+    ) -> UpstreamImageEditResponse:
+        first_started.set()
+        await release_first.wait()
+        return success_resp
+
+    transport = FakeUpstreamTransport([blocking_first, success_resp])
+    ledger = BalanceLedger(
+        tmp_path,
+        config_loader=lambda: BalanceConfig(
+            monthly_budget_usd=1.02,
+            warn_threshold_usd=1.02,
+            disable_threshold_usd=1.0,
+        ),
+        now_fn=lambda: fixed_now,
+    )
+    generator = ProductImageGenerator(
+        image_store=ProductImageStore(tmp_path),
+        ledger=ledger,
+        upstream_gate=UpstreamGate(
+            UpstreamGateConfig(max_concurrency=1, ipm_limit=0, max_retries=0)
+        ),
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(api_key="sk-serial-key"),
+    )
+
+    first_task = asyncio.create_task(generator.generate(_make_request()))
+    await first_started.wait()
+    second_task = asyncio.create_task(generator.generate(_make_request()))
+    await asyncio.sleep(0.05)
+    release_first.set()
+
+    first_result = await first_task
+    assert first_result.balance["disabled"] is True
+
+    with pytest.raises(BalanceThresholdExceededError):
+        await second_task
+
+    assert transport.call_count == 1
+
+
+@pytest.mark.anyio
+async def test_generator_classifies_upstream_errors_and_retries_429(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock(initial=10.0)
+    output_png_b64 = base64.b64encode(_encode_png((32, 32), (255, 255, 255))).decode(
+        "ascii"
+    )
+    ledger = BalanceLedger(
+        tmp_path,
+        config_loader=lambda: BalanceConfig(monthly_budget_usd=25.0),
+    )
+    image_store = ProductImageStore(tmp_path)
+
+    def build_generator(
+        outcomes: list[UpstreamImageEditResponse | Exception],
+        *,
+        gate_config: UpstreamGateConfig | None = None,
+    ) -> tuple[ProductImageGenerator, FakeUpstreamTransport]:
+        transport = FakeUpstreamTransport(outcomes)
+        gate = UpstreamGate(
+            gate_config
+            or UpstreamGateConfig(max_concurrency=2, ipm_limit=0, max_retries=1),
+            clock=clock.monotonic,
+            sleep_fn=clock.sleep,
+            jitter_fn=lambda: 0.0,
+        )
+        return (
+            ProductImageGenerator(
+                image_store=image_store,
+                ledger=ledger,
+                upstream_gate=gate,
+                upstream_transport=transport,
+                config_loader=lambda: GatewayConfig(api_key="sk-errors"),
+            ),
+            transport,
+        )
+
+    rate_limit_resp = UpstreamImageEditResponse(
+        status_code=429,
+        headers={"Retry-After": "7"},
+        payload={"error": {"message": "Slow down", "code": "rate_limit_exceeded"}},
+    )
+    rate_gen, rate_transport = build_generator([rate_limit_resp, rate_limit_resp])
+    with pytest.raises(UpstreamRateLimitedError) as rl_exc:
+        await rate_gen.generate(_make_request())
+    assert rl_exc.value.status_code == 429
+    assert rl_exc.value.code == "UPSTREAM_RATE_LIMITED"
+    assert rl_exc.value.headers == {"Retry-After": "7"}
+    assert len(rate_transport.requests) == 2
+
+    quota_resp = UpstreamImageEditResponse(
+        status_code=429,
+        headers={"Retry-After": "15"},
+        payload={"error": {"message": "No credits", "code": "insufficient_quota"}},
+    )
+    quota_gen, quota_transport = build_generator([quota_resp])
+    with pytest.raises(InsufficientQuotaError) as quota_exc:
+        await quota_gen.generate(_make_request())
+    assert quota_exc.value.status_code == 429
+    assert quota_exc.value.code == "INSUFFICIENT_QUOTA"
+    assert quota_exc.value.headers is None
+    assert len(quota_transport.requests) == 1
+
+    queue_gen, _ = build_generator(
+        [
+            UpstreamImageEditResponse(
+                status_code=200, payload={"data": [{"b64_json": output_png_b64}]}
+            )
+        ],
+        gate_config=UpstreamGateConfig(
+            max_concurrency=1, ipm_limit=1, max_retries=0, queue_timeout_seconds=5.0
+        ),
+    )
+    await queue_gen.generate(_make_request())
+    with pytest.raises(UpstreamQueueTimeoutError) as qt_exc:
+        await queue_gen.generate(_make_request())
+    assert qt_exc.value.status_code == 429
+    assert qt_exc.value.code == "UPSTREAM_QUEUE_TIMEOUT"
+    assert qt_exc.value.headers == {"Retry-After": "60"}
+
+    timeout_gen, _ = build_generator([UpstreamTimeoutError("read timed out")])
+    with pytest.raises(UpstreamRequestTimeoutError) as to_exc:
+        await timeout_gen.generate(_make_request())
+    assert to_exc.value.status_code == 504
+
+    conn_gen, _ = build_generator([RuntimeError("connection reset")])
+    with pytest.raises(UpstreamGatewayError) as conn_exc:
+        await conn_gen.generate(_make_request())
+    assert conn_exc.value.status_code == 502
+
+    empty_data_gen, _ = build_generator(
+        [UpstreamImageEditResponse(status_code=200, payload={"data": []})]
+    )
+    with pytest.raises(UpstreamGatewayError) as empty_data_exc:
+        await empty_data_gen.generate(_make_request())
+    assert empty_data_exc.value.status_code == 502
+
+    server_err_gen, _ = build_generator(
+        [
+            UpstreamImageEditResponse(
+                status_code=500,
+                payload={"error": {"message": "Upstream internal error"}},
+            )
+        ]
+    )
+    with pytest.raises(UpstreamGatewayError) as server_exc:
+        await server_err_gen.generate(_make_request())
+    assert server_exc.value.status_code == 500
+    assert "Upstream internal error" in server_exc.value.detail
+
+
+@pytest.mark.anyio
+async def test_generator_offloads_preprocess_and_postprocess_to_worker_threads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    output_png = _encode_png((64, 64), (255, 255, 255))
+    event_loop_thread_id = threading.get_ident()
+    observed_threads: dict[str, int] = {}
+    real_preprocess = image_codec.preprocess_source_image
+    real_postprocess = image_codec.postprocess_product_image
+
+    def tracked_preprocess(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+        observed_threads["preprocess"] = threading.get_ident()
+        return real_preprocess(raw_bytes)
+
+    def tracked_postprocess(
+        raw_bytes: bytes,
+        export_size: Any = "native",
+        export_format: str = "png",
+    ) -> tuple[bytes, str, str, str]:
+        observed_threads["postprocess"] = threading.get_ident()
+        return real_postprocess(
+            raw_bytes, export_size=export_size, export_format=export_format
+        )
+
+    monkeypatch.setattr(
+        "product_studio.generation.preprocess_source_image", tracked_preprocess
+    )
+    monkeypatch.setattr(
+        "product_studio.generation.postprocess_product_image", tracked_postprocess
+    )
+
+    transport = FakeUpstreamTransport()
+    transport.set_image_response(output_png)
+    generator = ProductImageGenerator(
+        image_store=ProductImageStore(tmp_path),
+        ledger=BalanceLedger(
+            tmp_path, config_loader=lambda: BalanceConfig(monthly_budget_usd=25.0)
+        ),
+        upstream_gate=UpstreamGate(UpstreamGateConfig(max_concurrency=1, ipm_limit=0)),
+        upstream_transport=transport,
+        config_loader=lambda: GatewayConfig(api_key="sk-threads"),
+    )
+
+    await generator.generate(_make_request())
+    assert observed_threads["preprocess"] != event_loop_thread_id
+    assert observed_threads["postprocess"] != event_loop_thread_id
+
+
+@pytest.mark.anyio
+async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> None:
+    transport = HttpxUpstreamImageTransport()
+    assert transport.timeout_seconds == UPSTREAM_TIMEOUT_SECONDS == 180.0
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    mock_transport = httpx.MockTransport(timeout_handler)
+    custom = HttpxUpstreamImageTransport(
+        timeout_seconds=180.0,
+        http_transport=mock_transport,
+    )
+    with pytest.raises(UpstreamTimeoutError):
+        await custom.edit_image(
+            UpstreamImageEditRequest(
+                base_url="https://api.openai.com/v1",
+                api_key="sk-test",
+                model="gpt-image-2.5-sunburst",
+                prompt="white background",
+                size="auto",
+                quality="medium",
+                output_format="png",
+                image_bytes=_encode_png(),
+            )
+        )
+
+    captured: dict[str, Any] = {}
+
+    def ok_handler(request: httpx.Request) -> httpx.Response:
+        captured["url"] = str(request.url)
+        captured["auth"] = request.headers.get("authorization")
+        captured["cf"] = request.headers.get("cf-aig-authorization")
+        return httpx.Response(
+            200,
+            headers={"x-request-id": "req-123"},
+            json={"data": [{"b64_json": "AAAA"}]},
+        )
+
+    ok_transport = HttpxUpstreamImageTransport(
+        http_transport=httpx.MockTransport(ok_handler)
+    )
+    aig_header_value = "aig-gateway-value"
+    ok_response = await ok_transport.edit_image(
+        UpstreamImageEditRequest(
+            base_url="https://gateway.example/v1/",
+            api_key="sk-test",
+            cf_aig_token=aig_header_value,
+            model="gpt-image-2.5-sunburst",
+            prompt="white background",
+            size="auto",
+            quality="medium",
+            output_format="png",
+            image_bytes=_encode_png(),
+        )
+    )
+    assert captured["url"] == "https://gateway.example/v1/images/edits"
+    assert captured["auth"] == "Bearer sk-test"
+    assert captured["cf"] == f"Bearer {aig_header_value}"
+    assert ok_response.status_code == 200
+    assert ok_response.headers["x-request-id"] == "req-123"
+    assert ok_response.json() == {"data": [{"b64_json": "AAAA"}]}
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid_value"),
+    [
+        ("quality", "ultra"),
+        ("export_size", "500x500"),
+        ("export_format", "bmp"),
+    ],
+)
+def test_generate_endpoint_rejects_invalid_controlled_form_parameters(
+    field_name: str,
+    invalid_value: str,
+    api_env: dict[str, str],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
+) -> None:
+    client = make_client(None)
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _encode_png(), "image/png")},
+        data={"prompt": "white background", field_name: invalid_value},
+    )
+
+    assert resp.status_code == 422
+    assert fake_upstream_transport.call_count == 0
+
+
+def test_generate_endpoint_maps_timeout_and_gateway_errors_to_504_and_502(
+    api_env: dict[str, str],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
+) -> None:
+    client: TestClient = make_client(None)
+
+    fake_upstream_transport.enqueue(UpstreamTimeoutError("upstream timeout"))
+    timeout_resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _encode_png(), "image/png")},
+        data={"prompt": "white background"},
+    )
+    assert timeout_resp.status_code == 504
+    assert "超时" in timeout_resp.json()["detail"]
+
+    fake_upstream_transport.enqueue(RuntimeError("socket closed"))
+    gateway_resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _encode_png(), "image/png")},
+        data={"prompt": "white background"},
+    )
+    assert gateway_resp.status_code == 502
+    assert "请求网关失败" in gateway_resp.json()["detail"]
+
+    fake_upstream_transport.set_response({"data": []})
+    missing_image_resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _encode_png(), "image/png")},
+        data={"prompt": "white background"},
+    )
+    assert missing_image_resp.status_code == 502
+    assert missing_image_resp.json()["detail"] == "API 未返回图片数据"

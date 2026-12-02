@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import base64
 import io
 import json
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, patch
 
 import pytest
-from fastapi.testclient import TestClient
+from conftest import ClientFactory, FakeUpstreamTransport
 from PIL import Image
 
 from product_studio.balance import BalanceConfig
@@ -22,19 +18,9 @@ def _make_png_bytes(color: tuple[int, int, int] = (255, 0, 0)) -> bytes:
     return buf.getvalue()
 
 
-class _FakeUpstreamResponse:
-    def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
-        self.status_code = status_code
-        self._payload = payload
-        self.text = json.dumps(payload)
-
-    def json(self) -> dict[str, Any]:
-        return self._payload
-
-
 def test_config_and_balance_endpoints_expose_balance_snapshot(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
 ) -> None:
     client = make_client(None)
     config_resp = client.get("/api/config", headers=api_env)
@@ -54,7 +40,8 @@ def test_generate_blocks_with_402_when_below_threshold_while_history_and_downloa
     tmp_path: Path,
     fixed_now: datetime,
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(
         BalanceConfig(
@@ -91,20 +78,17 @@ def test_generate_blocks_with_402_when_below_threshold_while_history_and_downloa
         encoding="utf-8",
     )
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post", new_callable=AsyncMock
-    ) as mock_post:
-        gen_resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("item.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
-        assert gen_resp.status_code == 402
-        body = gen_resp.json()
-        assert body["code"] == "BALANCE_BELOW_THRESHOLD"
-        assert body["balance"]["disabled"] is True
-        mock_post.assert_not_awaited()
+    gen_resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("item.png", _make_png_bytes(), "image/png")},
+        data={"prompt": "white background"},
+    )
+    assert gen_resp.status_code == 402
+    body = gen_resp.json()
+    assert body["code"] == "BALANCE_BELOW_THRESHOLD"
+    assert body["balance"]["disabled"] is True
+    assert fake_upstream_transport.call_count == 0
 
     hist_resp = client.get("/api/history", headers=api_env)
     assert hist_resp.status_code == 200
@@ -126,34 +110,27 @@ def test_generate_blocks_with_402_when_below_threshold_while_history_and_downloa
 def test_generate_charges_ledger_and_returns_cost_and_updated_balance(
     tmp_path: Path,
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
-    fake_png_b64 = base64.b64encode(_make_png_bytes((255, 255, 255))).decode("ascii")
-    fake_resp = _FakeUpstreamResponse(
-        {
-            "data": [{"b64_json": fake_png_b64}],
-            "usage": {
-                "input_tokens": 1067,
-                "input_tokens_details": {"image_tokens": 928, "text_tokens": 139},
-                "output_tokens": 439,
-                "output_tokens_details": {"image_tokens": 439, "text_tokens": 0},
-                "total_tokens": 1506,
-            },
-        }
+    fake_upstream_transport.set_image_response(
+        _make_png_bytes((255, 255, 255)),
+        usage={
+            "input_tokens": 1067,
+            "input_tokens_details": {"image_tokens": 928, "text_tokens": 139},
+            "output_tokens": 439,
+            "output_tokens_details": {"image_tokens": 439, "text_tokens": 0},
+            "total_tokens": 1506,
+        },
     )
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=fake_resp,
-    ):
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background", "model": "gpt-image-2.5-sunburst"},
-        )
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
+        data={"prompt": "white background", "model": "gpt-image-2.5-sunburst"},
+    )
 
     assert resp.status_code == 200
     payload = resp.json()
@@ -174,7 +151,8 @@ def test_generate_charges_ledger_and_returns_cost_and_updated_balance(
 def test_gateway_url_defaults_to_openai_and_supports_override_and_cf_aig_token(
     monkeypatch: pytest.MonkeyPatch,
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("CF_AIG_TOKEN", raising=False)
@@ -191,30 +169,19 @@ def test_gateway_url_defaults_to_openai_and_supports_override_and_cf_aig_token(
     assert override_cfg.status_code == 200
     assert override_cfg.json()["gateway_url"] == "https://example-gateway.test/v1"
 
-    fake_png_b64 = base64.b64encode(_make_png_bytes((255, 255, 255))).decode("ascii")
-    fake_resp = _FakeUpstreamResponse({"data": [{"b64_json": fake_png_b64}]})
-
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=fake_resp,
-    ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background"},
-        )
+    fake_upstream_transport.set_image_response(_make_png_bytes((255, 255, 255)))
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
+        data={"prompt": "white background"},
+    )
 
     assert resp.status_code == 200
-    assert mock_post.await_args is not None
-    assert (
-        mock_post.await_args.args[0] == "https://example-gateway.test/v1/images/edits"
-    )
-    assert (
-        mock_post.await_args.kwargs["headers"]["cf-aig-authorization"]
-        == "Bearer cf-secret-token"
-    )
+    assert fake_upstream_transport.call_count == 1
+    sent = fake_upstream_transport.requests[0]
+    assert sent.endpoint_url == "https://example-gateway.test/v1/images/edits"
+    assert sent.build_headers()["cf-aig-authorization"] == "Bearer cf-secret-token"
 
 
 @pytest.mark.parametrize(
@@ -224,57 +191,47 @@ def test_gateway_url_defaults_to_openai_and_supports_override_and_cf_aig_token(
 def test_generate_rejects_unsupported_models_without_calling_upstream(
     unsupported_model: str,
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-    ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background", "model": unsupported_model},
-        )
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
+        data={"prompt": "white background", "model": unsupported_model},
+    )
 
     assert resp.status_code == 422
-    mock_post.assert_not_awaited()
+    assert fake_upstream_transport.call_count == 0
 
 
 def test_generate_accepts_gpt_image_2_6_and_omits_legacy_input_fidelity(
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
-    fake_png_b64 = base64.b64encode(_make_png_bytes((255, 255, 255))).decode("ascii")
-    fake_resp = _FakeUpstreamResponse(
-        {
-            "data": [{"b64_json": fake_png_b64}],
-            "usage": {
-                "input_tokens": 1000,
-                "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
-                "output_tokens": 1449,
-                "output_tokens_details": {"image_tokens": 1449, "text_tokens": 0},
-            },
-        }
+    fake_upstream_transport.set_image_response(
+        _make_png_bytes((255, 255, 255)),
+        usage={
+            "input_tokens": 1000,
+            "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
+            "output_tokens": 1449,
+            "output_tokens_details": {"image_tokens": 1449, "text_tokens": 0},
+        },
     )
 
-    with patch(
-        "product_studio.app.httpx.AsyncClient.post",
-        new_callable=AsyncMock,
-        return_value=fake_resp,
-    ) as mock_post:
-        resp = client.post(
-            "/api/generate",
-            headers=api_env,
-            files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
-            data={"prompt": "white background", "model": "gpt-image-2.6-sunburst"},
-        )
+    resp = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _make_png_bytes(), "image/png")},
+        data={"prompt": "white background", "model": "gpt-image-2.6-sunburst"},
+    )
 
     assert resp.status_code == 200
-    assert mock_post.await_args is not None
-    sent_form = mock_post.await_args.kwargs["data"]
+    assert fake_upstream_transport.call_count == 1
+    sent_form = fake_upstream_transport.requests[0].build_form_data()
     assert sent_form["model"] == "gpt-image-2.6-sunburst"
     assert "input_fidelity" not in sent_form
     payload = resp.json()

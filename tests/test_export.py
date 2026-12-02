@@ -1,19 +1,13 @@
 from __future__ import annotations
 
-import base64
 import io
 import json
 import zipfile
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any
-from unittest.mock import AsyncMock, patch
 from urllib.parse import unquote
 
-from fastapi.testclient import TestClient
+from conftest import ClientFactory, FakeUpstreamTransport
 from PIL import Image
-
-from product_studio.balance import BalanceConfig
 
 
 def _make_png_bytes(color: tuple[int, int, int] = (255, 255, 255)) -> bytes:
@@ -22,19 +16,9 @@ def _make_png_bytes(color: tuple[int, int, int] = (255, 255, 255)) -> bytes:
     return buf.getvalue()
 
 
-class _FakeUpstreamResponse:
-    def __init__(self, payload: dict[str, Any], status_code: int = 200) -> None:
-        self.status_code = status_code
-        self._payload = payload
-        self.text = json.dumps(payload)
-
-    def json(self) -> dict[str, Any]:
-        return self._payload
-
-
 def test_product_image_download_strips_random_id_prefix_in_content_disposition(
     tmp_path: Path,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     auth_headers: dict[str, str],
 ) -> None:
     stored_name = "a1b2c3d4e5f6_SKU_1001_white.png"
@@ -51,7 +35,7 @@ def test_product_image_download_strips_random_id_prefix_in_content_disposition(
 
 def test_product_image_download_preserves_plain_names_and_handles_cjk(
     tmp_path: Path,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     auth_headers: dict[str, str],
 ) -> None:
     plain_name = "sample.png"
@@ -74,7 +58,7 @@ def test_product_image_download_preserves_plain_names_and_handles_cjk(
 
 def test_download_zip_uses_clean_deduplicated_export_filenames(
     tmp_path: Path,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     auth_headers: dict[str, str],
 ) -> None:
     files = {
@@ -110,7 +94,7 @@ def test_download_zip_uses_clean_deduplicated_export_filenames(
 
 def test_history_backfills_export_filename_for_legacy_records(
     tmp_path: Path,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     auth_headers: dict[str, str],
 ) -> None:
     stored_name = "abcdef012345_lamp_white.png"
@@ -143,7 +127,7 @@ def test_history_backfills_export_filename_for_legacy_records(
 
 def test_download_zip_skips_occupied_numeric_suffix_without_overwriting(
     tmp_path: Path,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     auth_headers: dict[str, str],
 ) -> None:
     files = [
@@ -173,24 +157,19 @@ def test_download_zip_skips_occupied_numeric_suffix_without_overwriting(
 def test_generate_persists_and_returns_clean_export_filename(
     tmp_path: Path,
     api_env: dict[str, str],
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
 ) -> None:
     client = make_client(None)
     png_bytes = _make_png_bytes()
-    fake_response = _FakeUpstreamResponse(
-        {
-            "data": [{"b64_json": base64.b64encode(png_bytes).decode("ascii")}],
-            "usage": {"total_tokens": 100},
-        }
-    )
+    fake_upstream_transport.set_image_response(png_bytes, usage={"total_tokens": 100})
 
-    with patch("httpx.AsyncClient.post", new=AsyncMock(return_value=fake_response)):
-        response = client.post(
-            "/api/generate",
-            headers=api_env,
-            data={"prompt": "pure white", "export_format": "png"},
-            files={"file": ("SKU-42.jpg", png_bytes, "image/jpeg")},
-        )
+    response = client.post(
+        "/api/generate",
+        headers=api_env,
+        data={"prompt": "pure white", "export_format": "png"},
+        files={"file": ("SKU-42.jpg", png_bytes, "image/jpeg")},
+    )
 
     assert response.status_code == 200
     body = response.json()
@@ -204,7 +183,7 @@ def test_generate_persists_and_returns_clean_export_filename(
 
 def test_output_download_and_zip_reject_hidden_and_traversal_paths(
     tmp_path: Path,
-    make_client: Callable[[BalanceConfig | None], TestClient],
+    make_client: ClientFactory,
     auth_headers: dict[str, str],
 ) -> None:
     (tmp_path / ".secret.png").write_bytes(b"hidden")
