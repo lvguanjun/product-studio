@@ -47,6 +47,7 @@ function buildDocumentHtml() {
   const rawHtml = fs.readFileSync(path.join(staticDir, "index.html"), "utf-8");
   const css = fs.readFileSync(path.join(staticDir, "studio.css"), "utf-8");
   const uiLogicJs = fs.readFileSync(path.join(staticDir, "ui_logic.js"), "utf-8");
+  const overlayStackJs = fs.readFileSync(path.join(staticDir, "overlay_stack.js"), "utf-8");
   const studioJs = fs.readFileSync(path.join(staticDir, "studio.js"), "utf-8");
   const faviconSvg = fs.readFileSync(path.join(staticDir, "favicon.svg"), "utf-8");
   const faviconDataUrl = `data:image/svg+xml;base64,${Buffer.from(faviconSvg, "utf-8").toString("base64")}`;
@@ -78,6 +79,10 @@ function buildDocumentHtml() {
     .replace(
       '<script src="/static/ui_logic.js"></script>',
       () => `<script>${fetchStub}</script><script>${uiLogicJs}</script>`
+    )
+    .replace(
+      '<script src="/static/overlay_stack.js"></script>',
+      () => `<script>${overlayStackJs}</script>`
     )
     .replace(
       '<script src="/static/studio.js"></script>',
@@ -647,3 +652,178 @@ def test_heic_import_async_preview_fallback_and_modal_degrade(
     assert result["brokenModalSingleMode"] is True
     assert result["brokenSliderHidden"] is True
     assert result["abortedSlowPreview"] is True
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    probe_js = """
+      const waitFrame = () =>
+        new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+      // 1) Open advanced drawer from #advancedSettingsBtn, then open confirm dialog from inside drawer
+      const drawerTrigger = document.getElementById("advancedSettingsBtn");
+      drawerTrigger.focus();
+      openAdvancedDrawer();
+      await waitFrame();
+      const focusInDrawer = document.activeElement ? document.activeElement.id : null;
+
+      const modelSelect = document.getElementById("modelSelect");
+      modelSelect.focus();
+      const dialogPromise = openAppDialog({
+        title: "确认",
+        message: "嵌套弹窗测试",
+      });
+      await waitFrame();
+      const focusInDialog = document.activeElement ? document.activeElement.id : null;
+      const lockedWithBoth = document.body.classList.contains("overlay-open");
+
+      // Tab wraps from the last dialog control back to the first dialog control
+      const dialogConfirmBtn = document.getElementById("appDialogConfirmBtn");
+      dialogConfirmBtn.focus();
+      const tabEvent = new KeyboardEvent("keydown", {
+        key: "Tab",
+        bubbles: true,
+        cancelable: true,
+      });
+      window.dispatchEvent(tabEvent);
+      const dialogTabWrapped = tabEvent.defaultPrevented &&
+        document.getElementById("appDialog").contains(document.activeElement) &&
+        document.activeElement !== dialogConfirmBtn;
+
+      // Pressing Escape dismisses only the top confirmation dialog and restores focus to #modelSelect
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      const dialogResult = await dialogPromise;
+      await waitFrame();
+      const dialogClosed = !document.getElementById("appDialog").classList.contains("open");
+      const drawerStillOpen = document
+        .getElementById("advancedDrawerBackdrop")
+        .classList.contains("open");
+      const lockedAfterDialogClose = document.body.classList.contains("overlay-open");
+      const focusRestoredToDrawerControl = document.activeElement
+        ? document.activeElement.id
+        : null;
+
+      // Second Escape dismisses the drawer and restores focus to #advancedSettingsBtn
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await waitFrame();
+      const drawerClosed = !document
+        .getElementById("advancedDrawerBackdrop")
+        .classList.contains("open");
+      const unlockedAfterDrawerClose = !document.body.classList.contains("overlay-open");
+      const focusRestoredToDrawerTrigger = document.activeElement
+        ? document.activeElement.id
+        : null;
+
+      // 2) Open compare modal, nest confirmation dialog on top, close both in sequence
+      const sampleFile = new File([new Uint8Array([137, 80, 78, 71])], "item.png", {
+        type: "image/png",
+      });
+      addFiles([sampleFile]);
+      const item = queueItems[0];
+      item.status = "done";
+      item.result = {
+        url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+        created_at: 1,
+        output_size: "1000x1000",
+        size_kb: 10.0,
+        export_filename: "item_white.png",
+      };
+      patchCardElement(item);
+      const compareTrigger = document.getElementById("dropzone");
+      compareTrigger.focus();
+      openCompareModal(item.uid);
+      await waitFrame();
+      const compareCloseBtn = document.getElementById("closeModalBtn");
+      compareCloseBtn.focus();
+
+      const nestedCompareDialog = openAppDialog({
+        title: "对比弹窗上层确认",
+        message: "确认关闭",
+      });
+      await waitFrame();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await nestedCompareDialog;
+      await waitFrame();
+      const focusBackInCompare = document.activeElement ? document.activeElement.id : null;
+      const compareStillOpen = document.getElementById("compareModal").classList.contains("open");
+
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await waitFrame();
+      const compareClosed = !document.getElementById("compareModal").classList.contains("open");
+      const focusBackToCompareTrigger = document.activeElement ? document.activeElement.id : null;
+
+      // 3) Mobile balance sheet Escape dismissal restores focus to #balanceStatus
+      const balanceTrigger = document.getElementById("balanceStatus");
+      balanceTrigger.focus();
+      toggleBalancePopover(true);
+      await waitFrame();
+      const focusInBalanceSheet = document.activeElement ? document.activeElement.id : null;
+      const balanceLocked = document.body.classList.contains("overlay-open");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await waitFrame();
+      const balanceClosed = document.getElementById("balancePopover").hidden;
+      const balanceUnlocked = !document.body.classList.contains("overlay-open");
+      const focusBackToBalanceTrigger = document.activeElement ? document.activeElement.id : null;
+
+      return {
+        focusInDrawer,
+        focusInDialog,
+        lockedWithBoth,
+        dialogTabWrapped,
+        dialogResult,
+        dialogClosed,
+        drawerStillOpen,
+        lockedAfterDialogClose,
+        focusRestoredToDrawerControl,
+        drawerClosed,
+        unlockedAfterDrawerClose,
+        focusRestoredToDrawerTrigger,
+        focusBackInCompare,
+        compareStillOpen,
+        compareClosed,
+        focusBackToCompareTrigger,
+        focusInBalanceSheet,
+        balanceLocked,
+        balanceClosed,
+        balanceUnlocked,
+        focusBackToBalanceTrigger,
+      };
+    """
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-profile-overlays",
+        probe_js,
+    )
+
+    assert result == {
+        "focusInDrawer": "closeAdvancedBtn",
+        "focusInDialog": "appDialogConfirmBtn",
+        "lockedWithBoth": True,
+        "dialogTabWrapped": True,
+        "dialogResult": None,
+        "dialogClosed": True,
+        "drawerStillOpen": True,
+        "lockedAfterDialogClose": True,
+        "focusRestoredToDrawerControl": "modelSelect",
+        "drawerClosed": True,
+        "unlockedAfterDrawerClose": True,
+        "focusRestoredToDrawerTrigger": "advancedSettingsBtn",
+        "focusBackInCompare": "closeModalBtn",
+        "compareStillOpen": True,
+        "compareClosed": True,
+        "focusBackToCompareTrigger": "dropzone",
+        "focusInBalanceSheet": "closeBalanceSheetBtn",
+        "balanceLocked": True,
+        "balanceClosed": True,
+        "balanceUnlocked": True,
+        "focusBackToBalanceTrigger": "balanceStatus",
+    }
