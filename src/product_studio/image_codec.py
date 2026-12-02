@@ -3,12 +3,18 @@ from __future__ import annotations
 import io
 from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
-from PIL import Image, ImageChops
+import pillow_heif
+from PIL import Image, ImageChops, ImageCms, ImageOps
 
 from product_studio.settings import ExportSize
 
 PURE_WHITE = (255, 255, 255)
+MAX_INPUT_EDGE_PX = 2048
+INPUT_JPEG_QUALITY = 95
+PREVIEW_MAX_EDGE_PX = 1200
+PREVIEW_JPEG_QUALITY = 85
 NEAR_WHITE_MIN_CHANNEL = 250
 NEAR_WHITE_MAX_CHROMA = 6
 COMPLETE_SUBJECT_TARGET_RATIO = 0.80
@@ -25,9 +31,12 @@ _NEAR_WHITE_NEUTRAL_LUT = [
 ]
 _NON_PURE_WHITE_LUT = [255 if value < 255 else 0 for value in range(256)]
 
+pillow_heif.register_heif_opener()
+_SRGB_PROFILE = ImageCms.createProfile("sRGB")
+
 
 @dataclass(frozen=True)
-class EdgeContacts:
+class _EdgeContacts:
     left: bool
     right: bool
     top: bool
@@ -38,15 +47,111 @@ class EdgeContacts:
         return self.left or self.right or self.top or self.bottom
 
 
-def _flatten_to_white_rgb(image: Image.Image) -> Image.Image:
+def _convert_icc_to_srgb(
+    image: Image.Image,
+    icc_profile: bytes | None,
+    *,
+    output_mode: str,
+) -> Image.Image:
+    if not icc_profile:
+        return image
+    source = image.convert(output_mode) if image.mode == "P" else image
+    try:
+        converted = ImageCms.profileToProfile(
+            source,
+            io.BytesIO(icc_profile),
+            _SRGB_PROFILE,
+            renderingIntent=ImageCms.Intent.PERCEPTUAL,
+            outputMode=output_mode,
+        )
+    except (ImageCms.PyCMSError, OSError, ValueError):
+        return image
+    return converted if converted is not None else image
+
+
+def _flatten_to_white_rgb(
+    image: Image.Image,
+    *,
+    icc_profile: bytes | None = None,
+) -> tuple[Image.Image, bool]:
     if image.has_transparency_data:
-        white_canvas = Image.new("RGB", image.size, PURE_WHITE)
-        rgba_image = image.convert("RGBA")
+        rgba_image = _convert_icc_to_srgb(
+            image.convert("RGBA"), icc_profile, output_mode="RGBA"
+        )
+        white_canvas = Image.new("RGB", rgba_image.size, PURE_WHITE)
         white_canvas.paste(rgba_image, mask=rgba_image.split()[3])
-        return white_canvas
-    if image.mode != "RGB":
-        return image.convert("RGB")
-    return image
+        return white_canvas, True
+    converted = _convert_icc_to_srgb(image, icc_profile, output_mode="RGB")
+    if converted.mode != "RGB":
+        converted = converted.convert("RGB")
+    return converted, False
+
+
+def _normalize_source_image(
+    raw_bytes: bytes,
+) -> tuple[Image.Image, tuple[int, int], list[str]]:
+    opened_image: Image.Image = Image.open(io.BytesIO(raw_bytes))
+    transposed = ImageOps.exif_transpose(opened_image)
+    image: Image.Image = transposed if transposed is not None else opened_image
+    orig_size = image.size
+    raw_icc = image.info.get("icc_profile") or opened_image.info.get("icc_profile")
+    icc_profile = raw_icc if isinstance(raw_icc, bytes) else None
+    actions: list[str] = []
+
+    flattened, had_transparency = _flatten_to_white_rgb(image, icc_profile=icc_profile)
+    if had_transparency:
+        actions.append("透明底转白底")
+
+    return flattened, orig_size, actions
+
+
+def _resize_and_encode_jpeg(
+    image: Image.Image,
+    *,
+    max_edge_px: int,
+    quality: int,
+) -> tuple[bytes, bool]:
+    resized = False
+    if max(image.size) > max_edge_px:
+        image.thumbnail((max_edge_px, max_edge_px), Image.Resampling.LANCZOS)
+        resized = True
+    output_buffer = io.BytesIO()
+    image.save(
+        output_buffer,
+        format="JPEG",
+        quality=quality,
+        optimize=True,
+    )
+    return output_buffer.getvalue(), resized
+
+
+def preprocess_source_image(
+    raw_bytes: bytes,
+) -> tuple[bytes, dict[str, Any]]:
+    image, (orig_width, orig_height), actions = _normalize_source_image(raw_bytes)
+    processed_bytes, resized = _resize_and_encode_jpeg(
+        image, max_edge_px=MAX_INPUT_EDGE_PX, quality=INPUT_JPEG_QUALITY
+    )
+    if resized:
+        actions.append(f"高像素等比压缩至 {image.width}x{image.height}")
+    if not actions:
+        actions.append("标准 RGB 直传")
+
+    report = {
+        "orig_size": f"{orig_width}x{orig_height}",
+        "processed_size": f"{image.width}x{image.height}",
+        "actions": actions,
+        "input_kb": round(len(processed_bytes) / 1024, 1),
+    }
+    return processed_bytes, report
+
+
+def render_source_preview(raw_bytes: bytes) -> bytes:
+    image, _, _ = _normalize_source_image(raw_bytes)
+    preview_bytes, _ = _resize_and_encode_jpeg(
+        image, max_edge_px=PREVIEW_MAX_EDGE_PX, quality=PREVIEW_JPEG_QUALITY
+    )
+    return preview_bytes
 
 
 def _min_channel(image: Image.Image) -> Image.Image:
@@ -141,11 +246,11 @@ def _build_subject_mask(image: Image.Image) -> Image.Image:
     return _min_channel(image).point(_NON_PURE_WHITE_LUT)
 
 
-def _detect_edge_contacts(subject_mask: Image.Image) -> EdgeContacts:
+def _detect_edge_contacts(subject_mask: Image.Image) -> _EdgeContacts:
     width, height = subject_mask.size
     mask_bytes = subject_mask.tobytes()
 
-    return EdgeContacts(
+    return _EdgeContacts(
         left=255 in mask_bytes[0::width],
         right=255 in mask_bytes[width - 1 :: width],
         top=255 in mask_bytes[:width],
@@ -186,7 +291,7 @@ def _resize_and_place_on_square_canvas(
 def _contain_with_edge_alignment(
     image: Image.Image,
     target_edge: int,
-    contacts: EdgeContacts,
+    contacts: _EdgeContacts,
 ) -> Image.Image:
     scale = target_edge / max(image.width, image.height)
     return _resize_and_place_on_square_canvas(
@@ -232,7 +337,7 @@ def _fit_complete_subject_to_square(
     )
 
 
-def frame_square_product_image(image: Image.Image, target_edge: int) -> Image.Image:
+def _frame_square_product_image(image: Image.Image, target_edge: int) -> Image.Image:
     subject_mask = _build_subject_mask(image)
     contacts = _detect_edge_contacts(subject_mask)
     if contacts.any_touched:
@@ -246,11 +351,12 @@ def postprocess_product_image(
     export_format: str = "png",
 ) -> tuple[bytes, str, str, str]:
     opened = Image.open(io.BytesIO(raw_bytes))
-    image = _normalize_outer_near_white(_flatten_to_white_rgb(opened))
+    flattened, _ = _flatten_to_white_rgb(opened)
+    image = _normalize_outer_near_white(flattened)
 
     target_edge = SQUARE_EXPORT_EDGES.get(export_size)
     if target_edge is not None:
-        image = frame_square_product_image(image, target_edge)
+        image = _frame_square_product_image(image, target_edge)
 
     final_dims = f"{image.width}x{image.height}"
     fmt = export_format.lower()

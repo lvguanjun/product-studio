@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import struct
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -12,9 +13,9 @@ from unittest.mock import AsyncMock, patch
 import pillow_heif
 import pytest
 from fastapi.testclient import TestClient
-from PIL import Image, ImageCms
+from PIL import Image, ImageCms, ImageDraw
 
-from product_studio.app import preprocess_image
+from product_studio import image_codec
 from product_studio.balance import BalanceConfig
 
 
@@ -88,73 +89,6 @@ class _FakeUpstreamResponse:
         return self._payload
 
 
-def test_preprocess_normalizes_exif_orientation_and_flattens_transparency_to_white_jpeg() -> (
-    None
-):
-    rgba = Image.new("RGBA", (120, 60), (0, 0, 0, 0))
-    for x in range(120):
-        for y in range(20):
-            rgba.putpixel((x, y), (220, 40, 40, 255))
-    exif = Image.Exif()
-    exif[274] = 6  # Rotate 270 CW / 90 CW on display => 60x120
-    raw_bytes = _encode_image(rgba, fmt="PNG", exif=exif)
-
-    processed_bytes, report = preprocess_image(raw_bytes)
-
-    decoded = Image.open(io.BytesIO(processed_bytes))
-    assert decoded.format == "JPEG"
-    assert decoded.mode == "RGB"
-    assert decoded.size == (60, 120)
-    assert report["orig_size"] == "60x120"
-    assert report["processed_size"] == "60x120"
-    # Transparent region (now on the left after 90 CW rotation) becomes white
-    assert decoded.getpixel((5, 60)) == (255, 255, 255)
-
-
-def test_preprocess_flattens_rgb_and_grayscale_png_transparency_keys_to_white() -> None:
-    rgb_with_trns = Image.new("RGB", (32, 32), (0, 0, 0))
-    raw_rgb = _encode_image(rgb_with_trns, fmt="PNG", transparency=(0, 0, 0))
-    processed_rgb, _ = preprocess_image(raw_rgb)
-    decoded_rgb = Image.open(io.BytesIO(processed_rgb))
-    assert decoded_rgb.format == "JPEG"
-    assert decoded_rgb.getpixel((16, 16)) == (255, 255, 255)
-
-    gray_with_trns = Image.new("L", (32, 32), 0)
-    raw_gray = _encode_image(gray_with_trns, fmt="PNG", transparency=0)
-    processed_gray, _ = preprocess_image(raw_gray)
-    decoded_gray = Image.open(io.BytesIO(processed_gray))
-    assert decoded_gray.format == "JPEG"
-    assert decoded_gray.getpixel((16, 16)) == (255, 255, 255)
-
-
-def test_preprocess_keeps_tall_screenshots_and_small_images_uncropped_and_unscaled() -> (
-    None
-):
-    tall = Image.new("RGB", (600, 1800), (120, 150, 200))
-    processed_tall, report_tall = preprocess_image(_encode_image(tall, fmt="PNG"))
-    decoded_tall = Image.open(io.BytesIO(processed_tall))
-    assert decoded_tall.format == "JPEG"
-    assert decoded_tall.size == (600, 1800)
-    assert report_tall["processed_size"] == "600x1800"
-
-    small = Image.new("RGB", (300, 300), (80, 90, 100))
-    processed_small, report_small = preprocess_image(_encode_image(small, fmt="PNG"))
-    decoded_small = Image.open(io.BytesIO(processed_small))
-    assert decoded_small.format == "JPEG"
-    assert decoded_small.size == (300, 300)
-    assert report_small["processed_size"] == "300x300"
-
-
-def test_preprocess_caps_high_resolution_images_at_2048px_max_edge() -> None:
-    large = Image.new("RGB", (4000, 3000), (20, 140, 210))
-    processed_bytes, report = preprocess_image(_encode_image(large, fmt="PNG"))
-    decoded = Image.open(io.BytesIO(processed_bytes))
-    assert decoded.format == "JPEG"
-    assert decoded.size == (2048, 1536)
-    assert report["orig_size"] == "4000x3000"
-    assert report["processed_size"] == "2048x1536"
-
-
 def test_generate_uploads_jpeg_and_ignores_removed_preprocess_toggle_params(
     api_env: dict[str, str],
     make_client: Callable[[BalanceConfig | None], TestClient],
@@ -192,51 +126,6 @@ def test_generate_uploads_jpeg_and_ignores_removed_preprocess_toggle_params(
     uploaded_image = Image.open(io.BytesIO(file_bytes))
     assert uploaded_image.format == "JPEG"
     assert uploaded_image.size == (819, 2048)
-
-
-def test_preprocess_decodes_heic_primary_frame_orientation_and_converts_icc_to_srgb() -> (
-    None
-):
-    swapped_icc = _make_swapped_rb_icc_profile()
-    secondary = Image.new("RGB", (80, 40), (10, 200, 20))
-    primary = Image.new("RGB", (120, 60), (220, 30, 20))
-    exif = Image.Exif()
-    exif[274] = 6  # Rotate 90 CW => 60x120
-
-    heic_bytes = _encode_heif(
-        secondary,
-        append_images=[primary],
-        primary_index=1,
-        exif=exif.tobytes(),
-        icc_profile=swapped_icc,
-        quality=100,
-    )
-
-    processed_bytes, report = preprocess_image(heic_bytes)
-
-    decoded = Image.open(io.BytesIO(processed_bytes))
-    assert decoded.format == "JPEG"
-    assert decoded.mode == "RGB"
-    assert decoded.size == (60, 120)
-    assert report["orig_size"] == "60x120"
-    assert report["processed_size"] == "60x120"
-    assert not decoded.info.get("icc_profile")
-    _assert_swapped_srgb_blue_pixel(decoded, (30, 60))
-
-
-def test_preprocess_falls_back_cleanly_on_corrupt_icc_profile() -> None:
-    raw_bytes = _encode_image(
-        Image.new("RGB", (64, 64), (210, 50, 30)),
-        fmt="PNG",
-        icc_profile=b"not-a-valid-icc-profile",
-    )
-
-    processed_bytes, report = preprocess_image(raw_bytes)
-
-    decoded = Image.open(io.BytesIO(processed_bytes))
-    assert decoded.format == "JPEG"
-    assert decoded.size == (64, 64)
-    assert report["processed_size"] == "64x64"
 
 
 def test_generate_accepts_heic_source_image_and_exports_standard_format(
@@ -356,3 +245,124 @@ def test_preview_endpoint_requires_basic_auth_when_access_key_is_set(
     )
     assert authorized.status_code == 200
     assert authorized.headers["content-type"] == "image/jpeg"
+
+
+def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
+    api_env: dict[str, str],
+    make_client: Callable[[BalanceConfig | None], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = make_client(None)
+    output_png = _encode_image(Image.new("RGB", (64, 64), (255, 255, 255)), fmt="PNG")
+    fake_resp = _FakeUpstreamResponse(
+        {"data": [{"b64_json": base64.b64encode(output_png).decode("ascii")}]}
+    )
+    source_png = _encode_image(Image.new("RGB", (64, 64), (30, 60, 90)), fmt="PNG")
+
+    event_loop_thread_id: int | None = None
+    observed_threads: dict[str, int] = {}
+    real_preprocess = image_codec.preprocess_source_image
+    real_preview = image_codec.render_source_preview
+    real_postprocess = image_codec.postprocess_product_image
+
+    async def fake_post(*args: Any, **kwargs: Any) -> _FakeUpstreamResponse:
+        nonlocal event_loop_thread_id
+        event_loop_thread_id = threading.get_ident()
+        return fake_resp
+
+    def tracked_preprocess(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+        observed_threads["preprocess"] = threading.get_ident()
+        return real_preprocess(raw_bytes)
+
+    def tracked_preview(raw_bytes: bytes) -> bytes:
+        observed_threads["preview"] = threading.get_ident()
+        return real_preview(raw_bytes)
+
+    def tracked_postprocess(
+        raw_bytes: bytes,
+        export_size: Any = "native",
+        export_format: str = "png",
+    ) -> tuple[bytes, str, str, str]:
+        observed_threads["postprocess"] = threading.get_ident()
+        return real_postprocess(
+            raw_bytes, export_size=export_size, export_format=export_format
+        )
+
+    monkeypatch.setattr(
+        "product_studio.app.preprocess_source_image", tracked_preprocess
+    )
+    monkeypatch.setattr("product_studio.app.render_source_preview", tracked_preview)
+    monkeypatch.setattr(
+        "product_studio.app.postprocess_product_image", tracked_postprocess
+    )
+
+    with (
+        client,
+        patch("product_studio.app.httpx.AsyncClient.post", side_effect=fake_post),
+    ):
+        generate_resp = client.post(
+            "/api/generate",
+            headers=api_env,
+            files={"file": ("sample.png", source_png, "image/png")},
+            data={"prompt": "white background", "export_size": "800x800"},
+        )
+        preview_resp = client.post(
+            "/api/preview",
+            headers=api_env,
+            files={"file": ("sample.png", source_png, "image/png")},
+        )
+
+    assert generate_resp.status_code == 200
+    assert preview_resp.status_code == 200
+    assert event_loop_thread_id is not None
+    assert observed_threads["preprocess"] != event_loop_thread_id
+    assert observed_threads["postprocess"] != event_loop_thread_id
+    assert observed_threads["preview"] != event_loop_thread_id
+
+
+def test_generate_defaults_upstream_size_to_auto_and_aligns_cropped_square_product_image(
+    api_env: dict[str, str],
+    make_client: Callable[[BalanceConfig | None], TestClient],
+) -> None:
+    client = make_client(None)
+    upstream_image = Image.new("RGB", (200, 400), (254, 254, 254))
+    ImageDraw.Draw(upstream_image).rectangle((80, 60, 199, 340), fill=(45, 55, 65))
+    fake_resp = _FakeUpstreamResponse(
+        {
+            "data": [
+                {
+                    "b64_json": base64.b64encode(
+                        _encode_image(upstream_image, fmt="PNG")
+                    ).decode("ascii")
+                }
+            ]
+        }
+    )
+    source_image_bytes = _encode_image(
+        Image.new("RGB", (200, 400), (180, 160, 140)), fmt="PNG"
+    )
+
+    with patch(
+        "product_studio.app.httpx.AsyncClient.post",
+        new_callable=AsyncMock,
+        return_value=fake_resp,
+    ) as mock_post:
+        resp = client.post(
+            "/api/generate",
+            headers=api_env,
+            files={"file": ("cropped_portrait.png", source_image_bytes, "image/png")},
+            data={"prompt": "white background", "export_size": "1000x1000"},
+        )
+
+    assert resp.status_code == 200
+    assert mock_post.await_args is not None
+    assert mock_post.await_args.kwargs["data"]["size"] == "auto"
+
+    body = resp.json()
+    assert body["output_size"] == "1000x1000"
+    file_resp = client.get(body["url"], headers=api_env)
+    assert file_resp.status_code == 200
+    saved = Image.open(io.BytesIO(file_resp.content)).convert("RGB")
+    assert saved.size == (1000, 1000)
+    assert saved.getpixel((100, 500)) == (255, 255, 255)
+    assert saved.getpixel((999, 500)) == (45, 55, 65)
