@@ -210,38 +210,55 @@
     return parts.join(" · ");
   }
 
-  const GPT_IMAGE_2_5_ESTIMATE_USD = { low: 0.015, medium: 0.04, high: 0.12 };
-  const GPT_IMAGE_2_6_ESTIMATE_USD = { low: 0.035, medium: 0.07, high: 0.12 };
-
-  const MODEL_UNIT_ESTIMATE_USD = {
-    "gpt-image-2.5-sunburst": GPT_IMAGE_2_5_ESTIMATE_USD,
-    "gpt-image-2.5-flare": GPT_IMAGE_2_5_ESTIMATE_USD,
-    "gpt-image-2.6-sunburst": GPT_IMAGE_2_6_ESTIMATE_USD,
-    "gpt-image-2.6-flare": GPT_IMAGE_2_6_ESTIMATE_USD,
-  };
-
   const QUALITY_OPTION_DESCRIPTIONS = {
     low: "快速省钱",
     medium: "主力推荐",
     high: "最高细节",
   };
 
-  function estimateUnitCostUsd(model, quality) {
-    const modelTable =
-      MODEL_UNIT_ESTIMATE_USD[model] ||
-      MODEL_UNIT_ESTIMATE_USD["gpt-image-2.5-sunburst"];
-    return modelTable[quality] || modelTable.medium || 0.04;
+  function resolveModelUnitEstimates(model, modelCatalog) {
+    if (!model || !modelCatalog) return null;
+    if (Array.isArray(modelCatalog)) {
+      const entry = modelCatalog.find((item) => item && item.id === model);
+      return entry && entry.unit_estimates_usd && typeof entry.unit_estimates_usd === "object"
+        ? entry.unit_estimates_usd
+        : null;
+    }
+    if (typeof modelCatalog === "object") {
+      const entry = modelCatalog[model];
+      if (!entry || typeof entry !== "object") return null;
+      if (entry.unit_estimates_usd && typeof entry.unit_estimates_usd === "object") {
+        return entry.unit_estimates_usd;
+      }
+      return entry;
+    }
+    return null;
   }
 
-  function estimateBatchCostUsd(count, model, quality) {
+  function estimateUnitCostUsd(model, quality, modelCatalog) {
+    const modelTable = resolveModelUnitEstimates(model, modelCatalog);
+    if (!modelTable) return null;
+    const rawEstimate =
+      modelTable[quality] !== undefined ? modelTable[quality] : modelTable.medium;
+    const numericEstimate = Number(rawEstimate);
+    if (!Number.isFinite(numericEstimate) || numericEstimate <= 0) return null;
+    return numericEstimate;
+  }
+
+  function estimateBatchCostUsd(count, model, quality, modelCatalog) {
+    const unitUsd = estimateUnitCostUsd(model, quality, modelCatalog);
+    if (unitUsd === null) return null;
     const safeCount = Math.max(0, Number(count) || 0);
-    return Number((safeCount * estimateUnitCostUsd(model, quality)).toFixed(3));
+    return Number((safeCount * unitUsd).toFixed(3));
   }
 
-  function formatQualityOptionLabel(model, quality) {
+  function formatQualityOptionLabel(model, quality, modelCatalog) {
     const normalizedQuality = QUALITY_OPTION_DESCRIPTIONS[quality] ? quality : "medium";
     const description = QUALITY_OPTION_DESCRIPTIONS[normalizedQuality];
-    const unitUsd = estimateUnitCostUsd(model, normalizedQuality);
+    const unitUsd = estimateUnitCostUsd(model, normalizedQuality, modelCatalog);
+    if (unitUsd === null) {
+      return `${normalizedQuality}（${description}）`;
+    }
     const priceText = `$${Number(unitUsd.toFixed(3))}`;
     return `${normalizedQuality}（${description} · 约 ${priceText}/张）`;
   }

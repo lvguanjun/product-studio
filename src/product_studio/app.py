@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, Any, TypedDict, cast
+from typing import Annotated, Any, cast
 
 import httpx
 import pillow_heif
@@ -40,11 +40,16 @@ from product_studio.balance import (
     calculate_generation_cost,
     compute_key_fingerprint,
 )
+from product_studio.catalog import (
+    DEFAULT_MODEL_ID,
+    ModelId,
+    list_public_models,
+    list_public_presets,
+)
 from product_studio.postprocess import postprocess_product_image
 from product_studio.settings import (
     FACTORY_DEFAULTS,
     AdvancedSettings,
-    ModelId,
     SettingsStore,
 )
 from product_studio.storage import ProductImageStore
@@ -68,54 +73,6 @@ PREVIEW_JPEG_QUALITY = 85
 pillow_heif.register_heif_opener()
 _SRGB_PROFILE = ImageCms.createProfile("sRGB")
 
-
-PRESETS = [
-    {
-        "id": "aliexpress_white",
-        "name": "速卖通白底主图",
-        "tag": "彻底白底 / 完整居中 / 裁切不补全",
-        "description": "提取商品主体换纯白底（含内部镂空与缝隙），去除截图 UI 与桌面反光色偏；完整商品自动居中 75–80%，局部裁切图严格保留原构图且绝不补全。",
-        "prompt": (
-            "Isolate only the main physical product from this image onto a clean, uniform pure solid white (#FFFFFF) studio background for an e-commerce product photo. "
-            "Completely remove all original background surfaces—including both the exterior background and any original background visible through interior holes, cutouts, handles, gaps, and transparent areas—"
-            "as well as any unrelated objects, webpage text, watermarks, app UI overlays, price tags, thumbnails, and mouse cursor arrows. "
-            "If an external overlay or watermark covers part of the product, faithfully restore only that locally covered surface without inventing new features.\n\n"
-            "Framing:\n"
-            "- If the entire product is clearly visible inside the frame, center it on pure white (#FFFFFF) at about 75–80% of the canvas with balanced white margins, uniform scaling, and a very subtle natural contact shadow beneath it.\n"
-            "- If any part of the product is cropped by the frame edges, shown only partially, or photographed as a close-up detail (or whenever uncertain), preserve the exact original crop, cutoff edges, position, proportions, and framing: "
-            "never outpaint, extend, reconstruct, complete edge-cropped casing/buttons/partial symbols/text, or recenter missing parts, and do not add extra drop shadow.\n\n"
-            "Fidelity & lighting:\n"
-            "Strictly preserve the real product's exact shape, proportions, inherent colors, textures, logos, printed/engraved text, numbers, button symbols, and on-device screens; "
-            "never rewrite, spell-check, invent, or artificially sharpen blurry or cropped characters—authenticity takes priority over sharpness. "
-            "Apply clean, even commercial studio lighting with subtle white balance correction to neutralize colored ambient casts or reflections from the original background while keeping true product colors accurate."
-        ),
-    },
-]
-
-
-class ModelInfo(TypedDict):
-    id: ModelId
-    label: str
-
-
-MODELS: list[ModelInfo] = [
-    {
-        "id": "gpt-image-2.5-sunburst",
-        "label": "gpt-image-2.5-sunburst（默认推荐）",
-    },
-    {
-        "id": "gpt-image-2.5-flare",
-        "label": "gpt-image-2.5-flare（快速）",
-    },
-    {
-        "id": "gpt-image-2.6-sunburst",
-        "label": "gpt-image-2.6-sunburst（精细编辑）",
-    },
-    {
-        "id": "gpt-image-2.6-flare",
-        "label": "gpt-image-2.6-flare（快速迭代）",
-    },
-]
 
 router = APIRouter()
 
@@ -363,8 +320,8 @@ async def get_config(
             "default_quality": global_defaults.quality,
             "factory_defaults": FACTORY_DEFAULTS.model_dump(),
             "global_defaults": global_defaults.model_dump(),
-            "models": MODELS,
-            "presets": PRESETS,
+            "models": list_public_models(),
+            "presets": list_public_presets(),
             "balance": balance,
         }
     )
@@ -412,7 +369,7 @@ async def generate_image(
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
     upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
-    model: Annotated[ModelId, Form()] = "gpt-image-2.5-sunburst",
+    model: Annotated[ModelId, Form()] = DEFAULT_MODEL_ID,
     quality: Annotated[str, Form()] = "medium",
     size: Annotated[str, Form()] = "auto",
     export_size: Annotated[str, Form()] = "1000x1000",

@@ -7,15 +7,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from product_studio.catalog import DEFAULT_MODEL_ID, ModelId, QualityLevel
 from product_studio.storage import atomic_write_json
 
-ModelId = Literal[
-    "gpt-image-2.5-sunburst",
-    "gpt-image-2.5-flare",
-    "gpt-image-2.6-sunburst",
-    "gpt-image-2.6-flare",
-]
-QualityLevel = Literal["low", "medium", "high"]
 ExportSize = Literal["1000x1000", "800x800", "native"]
 ExportFormat = Literal["png", "jpg", "webp"]
 
@@ -31,7 +25,7 @@ class AdvancedSettings(BaseModel):
 
 
 FACTORY_DEFAULTS = AdvancedSettings(
-    model="gpt-image-2.5-sunburst",
+    model=DEFAULT_MODEL_ID,
     quality="medium",
     concurrency=2,
     export_size="1000x1000",

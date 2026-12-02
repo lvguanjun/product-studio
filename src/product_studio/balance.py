@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from product_studio.catalog import get_model_pricing
 from product_studio.storage import ProductImageStore, atomic_write_json
 
 FALLBACK_IMAGE_COST_USD = 0.04
@@ -21,14 +22,6 @@ DEFAULT_BILLING_TIMEZONE = "UTC"
 
 CostSource = Literal["usage", "fallback"]
 BalanceState = Literal["ok", "warn", "disabled", "unconfigured"]
-
-
-@dataclass(frozen=True)
-class ModelTokenPricing:
-    input_text_per_million: float
-    input_image_per_million: float
-    output_text_per_million: float
-    output_image_per_million: float
 
 
 @dataclass(frozen=True)
@@ -48,16 +41,6 @@ class BillingPeriod:
     start_ts: float
     next_reset_ts: float
     next_reset_iso: str
-
-
-_GPT_IMAGE_ACTIVE_PRICING = ModelTokenPricing(5.0, 8.0, 0.0, 30.0)
-
-MODEL_PRICING: dict[str, ModelTokenPricing] = {
-    "gpt-image-2.5-sunburst": _GPT_IMAGE_ACTIVE_PRICING,
-    "gpt-image-2.5-flare": _GPT_IMAGE_ACTIVE_PRICING,
-    "gpt-image-2.6-sunburst": _GPT_IMAGE_ACTIVE_PRICING,
-    "gpt-image-2.6-flare": _GPT_IMAGE_ACTIVE_PRICING,
-}
 
 
 def _safe_non_negative_int(value: Any) -> int:
@@ -154,7 +137,7 @@ def calculate_generation_cost(
     model: str,
     usage: dict[str, Any] | None,
 ) -> tuple[float, CostSource]:
-    pricing = MODEL_PRICING.get(model)
+    pricing = get_model_pricing(model)
     if pricing is None or not isinstance(usage, dict) or not usage:
         return FALLBACK_IMAGE_COST_USD, "fallback"
 
