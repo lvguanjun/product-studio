@@ -18,5 +18,8 @@ dist/
 # Runtime outputs
 outputs/
 
+# Local scratch / specs
+.scratch/
+
 # OS
 .DS_Store

@@ -117,9 +117,10 @@ docker build -t product-studio .
 | --- | --- |
 | `GET /` | 返回 Web 工作台页面 |
 | `GET /healthz` | 健康检查（免认证），返回 `{"status": "ok"}` |
-| `GET /api/config` | 返回可用模型、场景预设、出厂/全局默认设置、网关状态与当前余额信息 |
+| `GET /api/config` | 返回可用模型（含各画质估算单价）、场景预设、出厂/全局默认设置、网关状态与当前余额信息 |
 | `PUT /api/settings` | 保存服务端全局默认设置（模型、画质、并发数、导出尺寸与格式） |
 | `GET /api/balance` | 查询当前 API Key 的月度预算与估算余额 |
+| `POST /api/preview` | 将上传的原图（如 HEIC/HEIF）无状态转码为 JPEG 预览图 |
 | `POST /api/generate` | 上传原图并调用模型生成白底成品图，持久化图片与元数据 |
 | `GET /api/outputs/{filename}` | 获取已生成的成品图文件 |
 | `GET /api/history?limit=40` | 获取历史生成记录（按创建时间倒序） |
@@ -130,15 +131,22 @@ docker build -t product-studio .
 ```text
 .
 ├── src/product_studio/
-│   ├── app.py          # FastAPI 应用工厂、路由、图片预处理/后处理与鉴权中间件
-│   ├── balance.py      # 月度预算估算、本地账本与阈值熔断逻辑
-│   ├── settings.py     # 服务端全局默认设置的校验与持久化存储
-│   ├── cli.py          # product-studio CLI 入口
-│   └── static/         # 前端工作台（HTML / CSS / JS）
-├── tests/              # pytest 后端与 Node.js 前端逻辑测试
-├── docker/             # 容器入口脚本
-├── docs/               # 架构决策记录（ADR）与开发文档
-├── GLOSSARY.md         # 领域术语表
+│   ├── app.py           # FastAPI 应用工厂、路由分发与鉴权中间件
+│   ├── catalog.py       # 权威模型目录、单价估算与内置场景预设
+│   ├── image_codec.py   # 原图预处理、HEIC 预览转码与方形白底后处理
+│   ├── storage.py       # 成品图与元数据原子持久化、历史记录与 ZIP 导出
+│   ├── generation.py    # 成品图生成编排管线与上游传输适配层
+│   ├── upstream_gate.py # 进程内上游并发控制、IPM 节流与退避重试闸门
+│   ├── balance.py       # 月度预算估算、本地账本与阈值熔断逻辑
+│   ├── settings.py      # 服务端全局默认设置的校验与持久化存储
+│   ├── cli.py           # product-studio CLI 入口
+│   └── static/          # 零构建前端工作台（batch_controller / overlay_stack / studio）
+├── tests/               # pytest 后端、Node.js 前端控制器与 Chrome 布局测试
+├── scripts/             # 本地校验脚本（check.sh）
+├── docker/              # 容器入口脚本
+├── docs/                # 架构决策记录（ADR）与开发文档
+├── CODING_STANDARDS.md  # 代码审查与前端开发规范
+├── GLOSSARY.md          # 领域术语表
 ├── Dockerfile
 ├── docker-compose.yml
 └── start.sh
@@ -146,7 +154,13 @@ docker build -t product-studio .
 
 ## 开发与校验
 
-与 `.github/workflows/ci-docker.yml` 保持一致的本地校验命令：
+可直接运行与 `.github/workflows/ci-docker.yml` 一致的完整本地校验脚本：
+
+```bash
+./scripts/check.sh
+```
+
+或分步执行：
 
 ```bash
 uv run ruff check .
@@ -155,8 +169,9 @@ uv run pyright
 uv run pytest
 ```
 
-若本机未安装 Node.js，可跳过标记为 `node` 的前端逻辑测试：
+若本机未安装 Node.js 或 Chrome，可按标记跳过对应前端测试：
 
 ```bash
 uv run pytest -m "not node"
+uv run pytest -m "not node and not browser"
 ```
