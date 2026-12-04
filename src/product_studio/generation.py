@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
@@ -17,7 +18,7 @@ from product_studio.balance import (
     calculate_generation_cost,
     compute_key_fingerprint,
 )
-from product_studio.catalog import ModelId, QualityLevel
+from product_studio.catalog import DEFAULT_MODEL_ID, MODELS_BY_ID, ModelId, QualityLevel
 from product_studio.image_codec import (
     postprocess_product_image,
     preprocess_source_image,
@@ -32,6 +33,8 @@ from product_studio.upstream_gate import (
 
 DEFAULT_GATEWAY_URL = "https://api.openai.com/v1"
 UPSTREAM_TIMEOUT_SECONDS = 180.0
+MAX_EDIT_INSTRUCTION_LENGTH = 2000
+EXPORT_MIME_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
 
 
 @dataclass(frozen=True)
@@ -55,6 +58,13 @@ def load_gateway_config_from_env() -> GatewayConfig:
 
 
 @dataclass(frozen=True)
+class UpstreamEditImage:
+    image_bytes: bytes
+    filename: str
+    mime_type: str
+
+
+@dataclass(frozen=True)
 class UpstreamImageEditRequest:
     base_url: str
     api_key: str
@@ -67,6 +77,16 @@ class UpstreamImageEditRequest:
     image_filename: str = "input.jpg"
     image_mime_type: str = "image/jpeg"
     cf_aig_token: str = ""
+    additional_images: tuple[UpstreamEditImage, ...] = ()
+
+    @property
+    def images(self) -> tuple[UpstreamEditImage, ...]:
+        return (
+            UpstreamEditImage(
+                self.image_bytes, self.image_filename, self.image_mime_type
+            ),
+            *self.additional_images,
+        )
 
     @property
     def endpoint_url(self) -> str:
@@ -135,6 +155,8 @@ class HttpxUpstreamImageTransport:
     async def edit_image(
         self, request: UpstreamImageEditRequest
     ) -> UpstreamImageEditResponse:
+        images = request.images
+        field_name = "image" if len(images) == 1 else "image[]"
         try:
             async with httpx.AsyncClient(
                 timeout=self._timeout_seconds,
@@ -144,13 +166,13 @@ class HttpxUpstreamImageTransport:
                     request.endpoint_url,
                     headers=request.build_headers(),
                     data=request.build_form_data(),
-                    files={
-                        "image": (
-                            request.image_filename,
-                            request.image_bytes,
-                            request.image_mime_type,
+                    files=[
+                        (
+                            field_name,
+                            (image.filename, image.image_bytes, image.mime_type),
                         )
-                    },
+                        for image in images
+                    ],
                 )
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(str(exc)) from exc
@@ -178,6 +200,14 @@ class GenerationRequest:
     size: str = "auto"
     export_size: ExportSize = "1000x1000"
     export_format: ExportFormat = "png"
+
+
+@dataclass(frozen=True)
+class RefinementRequest:
+    parent_id: str | None
+    edit_instruction: str
+    model: ModelId | None = None
+    quality: QualityLevel | None = None
 
 
 @dataclass(frozen=True)
@@ -306,6 +336,57 @@ def _extract_upstream_error_detail(response: UpstreamImageEditResponse) -> str:
     return error_detail
 
 
+def assemble_refinement_prompt(
+    edit_instruction: str, root_prompt: str, *, has_source: bool
+) -> str:
+    if has_source:
+        roles = (
+            "Image 1 is the current Product Image Revision to edit. Preserve its "
+            "unaffected regions, lighting, framing, and already-corrected areas. "
+            "Image 2 is the original Source Image. Consult it only to restore lost "
+            "or degraded details, packaging edges, badges, logos, or authentic text."
+        )
+    else:
+        roles = (
+            "Edit the supplied Product Image locally. Preserve its unaffected "
+            "regions, lighting, framing, and already-corrected areas."
+        )
+    prompt = (
+        f"{roles}\n\n"
+        f"Current Edit Instruction (highest priority):\n{edit_instruction}\n\n"
+        "Low-priority style and fidelity baseline. The current Edit Instruction "
+        "takes priority on conflict. Use the baseline only as a reference and do not "
+        "regenerate unaffected regions. Keep the background #FFFFFF, preserve "
+        "packaging and badges, never outpaint cropped edges, and do not invent "
+        "or rewrite authentic text."
+    )
+    return f"{prompt}\n{root_prompt}" if root_prompt else prompt
+
+
+def _legacy_export_format(filename: str, mime_type: str | None) -> ExportFormat:
+    extension = Path(filename).suffix.lower()
+    if extension == ".png":
+        return "png"
+    if extension in {".jpg", ".jpeg"}:
+        return "jpg"
+    if extension == ".webp":
+        return "webp"
+    if mime_type == "image/jpeg":
+        return "jpg"
+    if mime_type == "image/webp":
+        return "webp"
+    return "png"
+
+
+def _read_edit_image(path: Path | None, mime_type: str) -> UpstreamEditImage | None:
+    if path is not None:
+        try:
+            return UpstreamEditImage(path.read_bytes(), path.name, mime_type)
+        except OSError:
+            return None
+    return None
+
+
 class ProductImageGenerator:
     def __init__(
         self,
@@ -323,14 +404,7 @@ class ProductImageGenerator:
         self._config_loader = config_loader
 
     async def generate(self, request: GenerationRequest) -> GenerationOutcome:
-        config = self._config_loader()
-        if not config.api_key:
-            raise ApiNotConfiguredError()
-
-        current_balance = self._ledger.get_status(config.api_key)
-        if current_balance["disabled"]:
-            raise BalanceThresholdExceededError(current_balance)
-
+        config = self._configured_gateway()
         if not request.source_bytes:
             raise InvalidSourceImageError("上传的图片为空")
 
@@ -353,14 +427,154 @@ class ProductImageGenerator:
             image_bytes=processed_bytes,
             cf_aig_token=config.cf_aig_token,
         )
+        return await self._generate_product_image(
+            upstream_request,
+            started_at=started_at,
+            source_filename=request.source_filename,
+            source_image_bytes=processed_bytes,
+            preprocess=preprocess_report,
+            export_size=request.export_size,
+            export_format=request.export_format,
+        )
 
+    async def refine(self, request: RefinementRequest) -> GenerationOutcome:
+        started_at = time.time()
+        parent_id = request.parent_id or ""
+        parent = await asyncio.to_thread(
+            self._image_store.get_revision_record, parent_id
+        )
+        if parent is None:
+            raise GenerationError(status_code=404, detail="未找到要微调的版本")
+        parent_filename = parent.get("filename")
+        product = (
+            self._image_store.resolve_product_image(parent_filename)
+            if isinstance(parent_filename, str)
+            else None
+        )
+        if product is None:
+            raise GenerationError(status_code=404, detail="未找到要微调的图片")
+        edit_instruction = request.edit_instruction.strip()
+        if not 1 <= len(edit_instruction) <= MAX_EDIT_INSTRUCTION_LENGTH:
+            raise GenerationError(
+                status_code=422,
+                detail=f"微调指令须为 1 至 {MAX_EDIT_INSTRUCTION_LENGTH} 个字符",
+            )
+        config = self._configured_gateway()
+
+        stored_format = _legacy_export_format(
+            product.stored_filename, parent.get("mime")
+        )
+        parent_image = await asyncio.to_thread(
+            _read_edit_image,
+            self._image_store.resolve_raw_image(parent_id),
+            "image/png",
+        )
+        if parent_image is None:
+            parent_image = await asyncio.to_thread(
+                _read_edit_image, product.path, EXPORT_MIME_TYPES[stored_format]
+            )
+        if parent_image is None:
+            raise GenerationError(status_code=404, detail="未找到要微调的图片")
+        stored_source_id = parent.get("source_id")
+        source_id = stored_source_id if isinstance(stored_source_id, str) else None
+        source_image = (
+            await asyncio.to_thread(
+                _read_edit_image,
+                self._image_store.resolve_source_image(f"{source_id}.jpg"),
+                "image/jpeg",
+            )
+            if source_id
+            else None
+        )
+
+        root_id = str(parent.get("root_id") or parent_id)
+        root = (
+            parent
+            if root_id == parent_id
+            else await asyncio.to_thread(self._image_store.get_revision_record, root_id)
+        )
+        root_prompt = (root or {}).get("prompt")
+        parent_model = MODELS_BY_ID.get(str(parent.get("model")))
+        parent_quality = parent.get("quality")
+        export_size = parent.get("export_size")
+        if export_size not in ("1000x1000", "800x800", "native"):
+            output_size = parent.get("output_size")
+            export_size = (
+                output_size if output_size in ("1000x1000", "800x800") else "native"
+            )
+        export_format = parent.get("export_format")
+        if export_format not in ("png", "jpg", "webp"):
+            export_format = stored_format
+        source_filename = parent.get("orig_name")
+        if not source_filename:
+            exported = Path(product.export_filename)
+            source_filename = exported.stem.removesuffix("_white") + exported.suffix
+        upstream_request = UpstreamImageEditRequest(
+            base_url=config.base_url,
+            api_key=config.api_key,
+            cf_aig_token=config.cf_aig_token,
+            model=request.model
+            or (parent_model.id if parent_model else DEFAULT_MODEL_ID),
+            quality=request.quality
+            or (
+                parent_quality
+                if parent_quality in ("low", "medium", "high")
+                else "medium"
+            ),
+            prompt=assemble_refinement_prompt(
+                edit_instruction,
+                root_prompt.strip() if isinstance(root_prompt, str) else "",
+                has_source=source_image is not None,
+            ),
+            size="auto",
+            output_format="png",
+            image_bytes=parent_image.image_bytes,
+            image_filename=parent_image.filename,
+            image_mime_type=parent_image.mime_type,
+            additional_images=(source_image,) if source_image is not None else (),
+        )
+        return await self._generate_product_image(
+            upstream_request,
+            started_at=started_at,
+            source_filename=source_filename,
+            preprocess=parent.get("preprocess", {}),
+            export_size=export_size,
+            export_format=export_format,
+            source_id=source_id,
+            root_id=root_id,
+            parent_id=parent_id,
+            edit_instruction=edit_instruction,
+        )
+
+    def _configured_gateway(self) -> GatewayConfig:
+        config = self._config_loader()
+        if not config.api_key:
+            raise ApiNotConfiguredError()
+        self._check_balance(config.api_key)
+        return config
+
+    def _check_balance(self, api_key: str) -> None:
+        balance = self._ledger.get_status(api_key)
+        if balance["disabled"]:
+            raise BalanceThresholdExceededError(balance)
+
+    async def _generate_product_image(
+        self,
+        request: UpstreamImageEditRequest,
+        *,
+        started_at: float,
+        source_filename: str | None,
+        preprocess: dict[str, Any],
+        export_size: ExportSize,
+        export_format: ExportFormat,
+        source_image_bytes: bytes | None = None,
+        source_id: str | None = None,
+        root_id: str | None = None,
+        parent_id: str | None = None,
+        edit_instruction: str | None = None,
+    ) -> GenerationOutcome:
         item_id = uuid.uuid4().hex[:12]
         charged_outcome: _ChargedGenerationOutcome | None = None
-
-        def _recheck_balance_before_dispatch() -> None:
-            latest_balance = self._ledger.get_status(config.api_key)
-            if latest_balance["disabled"]:
-                raise BalanceThresholdExceededError(latest_balance)
 
         def _record_charge_before_slot_release(
             upstream_response: UpstreamImageEditResponse,
@@ -379,7 +593,7 @@ class ProductImageGenerator:
             )
             recorded_at = int(time.time())
             balance_after_charge = self._ledger.record_charge(
-                config.api_key,
+                request.api_key,
                 item_id=item_id,
                 model=request.model,
                 cost_usd=cost_usd_val,
@@ -397,8 +611,8 @@ class ProductImageGenerator:
 
         try:
             response = await self._upstream_gate.execute(
-                lambda: self._upstream_transport.edit_image(upstream_request),
-                before_dispatch=_recheck_balance_before_dispatch,
+                lambda: self._upstream_transport.edit_image(request),
+                before_dispatch=lambda: self._check_balance(request.api_key),
                 on_final_response=_record_charge_before_slot_release,
             )
         except BalanceThresholdExceededError:
@@ -433,22 +647,26 @@ class ProductImageGenerator:
         encoded = await asyncio.to_thread(
             postprocess_product_image,
             raw_generated,
-            export_size=request.export_size,
-            export_format=request.export_format,
+            export_size=export_size,
+            export_format=export_format,
         )
 
         elapsed = round(time.time() - started_at, 2)
-        key_fingerprint = compute_key_fingerprint(config.api_key)
-        meta = self._image_store.save_product_image(
+        key_fingerprint = compute_key_fingerprint(request.api_key)
+        meta = await asyncio.to_thread(
+            self._image_store.save_product_image,
             ProductImageWrite(
                 item_id=item_id,
                 image_bytes=encoded.image_bytes,
+                raw_png=raw_generated,
                 ext=encoded.ext,
                 mime_type=encoded.mime_type,
                 output_size=encoded.output_size,
-                source_filename=request.source_filename,
-                source_image_bytes=upstream_request.image_bytes,
-                prompt=upstream_request.prompt,
+                export_size=export_size,
+                export_format=export_format,
+                source_filename=source_filename,
+                source_image_bytes=source_image_bytes,
+                prompt=request.prompt,
                 model=request.model,
                 quality=request.quality,
                 elapsed=elapsed,
@@ -456,8 +674,12 @@ class ProductImageGenerator:
                 cost_usd=charged_outcome.cost_usd,
                 cost_source=charged_outcome.cost_source,
                 key_fingerprint=key_fingerprint,
-                preprocess=preprocess_report,
+                preprocess=preprocess,
                 created_at=charged_outcome.created_at,
-            )
+                source_id=source_id,
+                root_id=root_id,
+                parent_id=parent_id,
+                edit_instruction=edit_instruction,
+            ),
         )
         return GenerationOutcome(metadata=meta, balance=charged_outcome.balance)

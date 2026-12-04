@@ -6,6 +6,8 @@ import io
 import json
 import threading
 from datetime import UTC, datetime
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +30,7 @@ from product_studio.generation import (
     InsufficientQuotaError,
     InvalidSourceImageError,
     ProductImageGenerator,
+    UpstreamEditImage,
     UpstreamGatewayError,
     UpstreamImageEditRequest,
     UpstreamImageEditResponse,
@@ -586,6 +589,62 @@ async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> N
     assert ok_response.status_code == 200
     assert ok_response.headers["x-request-id"] == "req-123"
     assert ok_response.json() == {"data": [{"b64_json": "AAAA"}]}
+
+
+@pytest.mark.parametrize(
+    ("with_source", "expected"),
+    [
+        (False, [("image", "parent.png", "image/png", b"parent")]),
+        (
+            True,
+            [
+                ("image[]", "parent.png", "image/png", b"parent"),
+                ("image[]", "source.jpg", "image/jpeg", b"source"),
+            ],
+        ),
+    ],
+)
+@pytest.mark.anyio
+async def test_httpx_transport_sends_ordered_image_parts(
+    with_source: bool, expected: list[tuple[str, str, str, bytes]]
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        content_type = request.headers["Content-Type"].encode()
+        multipart = BytesParser(policy=policy.default).parsebytes(
+            b"Content-Type: " + content_type + b"\r\n\r\n" + request.content
+        )
+        assert [
+            (
+                part.get_param("name", header="Content-Disposition"),
+                part.get_filename(),
+                part.get_content_type(),
+                part.get_payload(decode=True),
+            )
+            for part in multipart.iter_parts()
+            if part.get_filename() is not None
+        ] == expected
+        return httpx.Response(200, json={})
+
+    transport = HttpxUpstreamImageTransport(http_transport=httpx.MockTransport(handler))
+    await transport.edit_image(
+        UpstreamImageEditRequest(
+            base_url="https://gateway.example/v1",
+            api_key="sk-test",
+            model="gpt-image-2.5-sunburst",
+            prompt="Clean up the shadow",
+            size="auto",
+            quality="medium",
+            output_format="png",
+            image_bytes=b"parent",
+            image_filename="parent.png",
+            image_mime_type="image/png",
+            additional_images=(
+                UpstreamEditImage(b"source", "source.jpg", "image/jpeg"),
+            )
+            if with_source
+            else (),
+        )
+    )
 
 
 @pytest.mark.parametrize(

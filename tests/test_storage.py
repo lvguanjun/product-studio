@@ -96,9 +96,12 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
         ProductImageWrite(
             item_id="a1b2c3d4e5f6",
             image_bytes=image_bytes,
+            raw_png=image_bytes,
             ext="png",
             mime_type="image/png",
             output_size="1000x1000",
+            export_size="1000x1000",
+            export_format="png",
             source_filename="SKU 42 / hero!.jpg",
             source_image_bytes=source_image_bytes,
             prompt="保持包装\n保留  文字",
@@ -137,6 +140,7 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
     )
     assert json.loads(saved_json.read_text(encoding="utf-8")) == meta
     assert sorted(p.name for p in store.output_dir.iterdir()) == [
+        ".raw",
         ".sources",
         "a1b2c3d4e5f6.json",
         "a1b2c3d4e5f6_hero_white.png",

@@ -42,6 +42,7 @@ from product_studio.generation import (
     GenerationRequest,
     HttpxUpstreamImageTransport,
     ProductImageGenerator,
+    RefinementRequest,
     UpstreamImageTransport,
     load_gateway_config_from_env,
 )
@@ -261,11 +262,41 @@ async def generate_image(
             )
         )
     except GenerationError as exc:
-        return JSONResponse(
-            status_code=exc.status_code,
-            content=exc.to_response_body(),
-            headers=exc.headers,
+        return generation_error_response(exc)
+    return JSONResponse(outcome.to_response_payload())
+
+
+def generation_error_response(exc: GenerationError) -> JSONResponse:
+    return JSONResponse(
+        status_code=exc.status_code,
+        content=exc.to_response_body(),
+        headers=exc.headers,
+    )
+
+
+class RefineBody(BaseModel):
+    parent_id: str | None = None
+    edit_instruction: str = ""
+    model: ModelId | None = None
+    quality: QualityLevel | None = None
+
+
+@router.post("/api/refine")
+async def refine_image(
+    body: RefineBody,
+    generator: Annotated[ProductImageGenerator, Depends(get_product_image_generator)],
+) -> JSONResponse:
+    try:
+        outcome = await generator.refine(
+            RefinementRequest(
+                parent_id=body.parent_id,
+                edit_instruction=body.edit_instruction,
+                model=body.model,
+                quality=body.quality,
+            )
         )
+    except GenerationError as exc:
+        return generation_error_response(exc)
     return JSONResponse(outcome.to_response_payload())
 
 

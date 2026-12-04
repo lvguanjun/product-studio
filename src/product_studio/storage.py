@@ -11,10 +11,14 @@ from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from product_studio.settings import ExportFormat, ExportSize
 
 INTERNAL_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{12}_(.+)$", re.IGNORECASE)
 SOURCE_FILENAME_RE = re.compile(r"[0-9a-f]{64}\.jpg")
+REVISION_ID_RE = re.compile(r"[a-zA-Z0-9_-]+")
 
 
 def atomic_write_bytes(path: Path, data: bytes, *, replace: bool = True) -> None:
@@ -33,9 +37,9 @@ def atomic_write_bytes(path: Path, data: bytes, *, replace: bool = True) -> None
         temp_path.unlink(missing_ok=True)
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
+def atomic_write_json(path: Path, payload: Any, *, replace: bool = True) -> None:
     encoded = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
-    atomic_write_bytes(path, encoded)
+    atomic_write_bytes(path, encoded, replace=replace)
 
 
 def derive_export_filename(stored_filename: str) -> str:
@@ -82,11 +86,14 @@ class ResolvedProductImage:
 class ProductImageWrite:
     item_id: str
     image_bytes: bytes
+    raw_png: bytes
     ext: str
     mime_type: str
     output_size: str
+    export_size: ExportSize
+    export_format: ExportFormat
     source_filename: str | None
-    source_image_bytes: bytes
+    source_image_bytes: bytes | None
     prompt: str
     model: str
     quality: str
@@ -97,6 +104,10 @@ class ProductImageWrite:
     key_fingerprint: str
     preprocess: dict[str, Any]
     created_at: int
+    source_id: str | None = None
+    root_id: str | None = None
+    parent_id: str | None = None
+    edit_instruction: str | None = None
 
 
 def _sanitize_source_stem(orig_name: str | None) -> str:
@@ -140,11 +151,10 @@ class ProductImageStore:
         safe_stem = _sanitize_source_stem(write.source_filename)
         saved_name = f"{write.item_id}_{safe_stem}_white.{write.ext}"
         export_name = f"{safe_stem}_white.{write.ext}"
-        source_id = sha256(write.source_image_bytes).hexdigest()
-        source_filename, source_url = _source_image_reference(source_id)
-
         meta: dict[str, Any] = {
             "id": write.item_id,
+            "root_id": write.root_id or write.item_id,
+            "parent_id": write.parent_id,
             "filename": saved_name,
             "export_filename": export_name,
             "orig_name": write.source_filename or "image.png",
@@ -152,6 +162,8 @@ class ProductImageStore:
             "mime": write.mime_type,
             "size_kb": round(len(write.image_bytes) / 1024, 1),
             "output_size": write.output_size,
+            "export_size": write.export_size,
+            "export_format": write.export_format,
             "model": write.model,
             "quality": write.quality,
             "elapsed": write.elapsed,
@@ -161,21 +173,59 @@ class ProductImageStore:
             "key_fingerprint": write.key_fingerprint,
             "preprocess": write.preprocess,
             "created_at": write.created_at,
-            "source_id": source_id,
-            "source_url": source_url,
             "prompt": write.prompt,
         }
+        if write.edit_instruction is not None:
+            meta["edit_instruction"] = write.edit_instruction
+
         image_path = self._output_dir / saved_name
         sidecar_path = self._output_dir / f"{write.item_id}.json"
-        atomic_write_bytes(image_path, write.image_bytes)
+        raw_dir = self._output_dir / ".raw"
+        if raw_dir.is_symlink():
+            raise OSError("Invalid raw Product Image directory")
+        raw_path = raw_dir / f"{write.item_id}.png"
+        atomic_write_bytes(image_path, write.image_bytes, replace=False)
+        raw_written = False
         try:
-            atomic_write_json(sidecar_path, meta)
-            self._retain_source_image(source_filename, write.source_image_bytes)
+            atomic_write_bytes(raw_path, write.raw_png, replace=False)
+            raw_written = True
+            source_id = write.source_id
+            if write.source_image_bytes is not None:
+                source_id = sha256(write.source_image_bytes).hexdigest()
+                source_filename, _ = _source_image_reference(source_id)
+                self._retain_source_image(source_filename, write.source_image_bytes)
+            meta["source_id"] = source_id
+            if source_id is not None:
+                source_filename, source_url = _source_image_reference(source_id)
+                if self.resolve_source_image(source_filename) is not None:
+                    meta["source_url"] = source_url
+            atomic_write_json(sidecar_path, meta, replace=False)
         except OSError:
-            sidecar_path.unlink(missing_ok=True)
             image_path.unlink(missing_ok=True)
+            if raw_written:
+                raw_path.unlink(missing_ok=True)
             raise
         return meta
+
+    def get_revision_record(self, item_id: str) -> dict[str, Any] | None:
+        if not REVISION_ID_RE.fullmatch(item_id):
+            return None
+        path = _resolve_contained_file(self._output_dir, f"{item_id}.json")
+        if path is None:
+            return None
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return (
+            record if isinstance(record, dict) and record.get("id") == item_id else None
+        )
+
+    def resolve_raw_image(self, item_id: str) -> Path | None:
+        raw_dir = self._output_dir / ".raw"
+        if not REVISION_ID_RE.fullmatch(item_id) or raw_dir.is_symlink():
+            return None
+        return _resolve_contained_file(raw_dir, f"{item_id}.png")
 
     def _retain_source_image(self, filename: str, image_bytes: bytes) -> None:
         source_path = self._source_image_path(filename)
