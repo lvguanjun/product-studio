@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+msg_file="$1"
+first_line="$(head -n 1 "$msg_file" | tr -d '\r')"
+
+# Allow git-generated merge, revert, and fixup/squash commits.
+if [[ "$first_line" =~ ^(Merge\ |Revert\ \"|fixup!\ |squash!\ ) ]]; then
+  exit 0
+fi
+
+pattern='^(feat|fix|docs|refactor|test|chore|perf|ci|build|style)(\([a-z0-9][a-z0-9._/-]*\))?(!)?: .+'
+if [[ ! "$first_line" =~ $pattern ]]; then
+  cat >&2 <<EOF
+Invalid commit message subject:
+  $first_line
+
+Expected Conventional Commits format:
+  <type>(<optional-scope>): <subject>
+
+Allowed types: feat, fix, docs, refactor, test, chore, perf, ci, build, style
+Examples:
+  feat(refinement): add grouped history and batch sync
+  fix(ui): preserve active revision on failed refinement
+EOF
+  exit 1
+fi

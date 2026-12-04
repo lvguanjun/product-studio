@@ -14,8 +14,12 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 ### Verification
 
-Before committing or finishing a task, run `./scripts/check.sh` (mirrors CI: Ruff lint/format, Pyright, and Pytest including Node and Chrome layout smoke tests).
+Before committing or finishing a task, run `./scripts/check.sh` as-is (mirrors CI: Ruff lint/format, Pyright, and Pytest). Browser tests in `tests/test_ui_browser.py` skip locally when Chrome is absent and run in CI.
+
+### Commits
+
+Use Conventional Commits (`<type>(<scope>): <subject>`), enforced by `.githooks/commit-msg` (`git config core.hooksPath .githooks`).
 
 ### Coding standards & UI tests
 
-Read `CODING_STANDARDS.md` during code review or when editing `src/product_studio/static/` (headless Batch logic lives in `batch_controller.js`, overlay management lives in `overlay_stack.js`, and `studio.js` is the thin DOM adapter; tests live in `tests/test_batch_controller.py`, `tests/test_overlay_stack.py`, `tests/test_ui.py`, and `tests/test_ui_browser.py`).
+Read `CODING_STANDARDS.md` during code review or when editing `src/product_studio/static/`.
