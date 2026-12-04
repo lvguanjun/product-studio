@@ -47,3 +47,15 @@ _Avoid_: Browser settings, local config, cached preferences
 **Scene Preset**:
 A built-in or user-saved prompt configuration selected for a **Batch** to define how **Source Images** are transformed into **Product Images**.
 _Avoid_: Template, style preset, prompt template
+
+**Refinement**:
+An iterative edit that takes an existing **Product Image**, its retained **Source Image** (when available), and an **Edit Instruction** to produce a new **Revision** of that **Product Image**.
+_Avoid_: Re-edit, follow-up edit, tweak
+
+**Edit Instruction**:
+A per-image change request entered by the user for a single **Refinement**, distinct from the batch-wide **Scene Preset**.
+_Avoid_: Follow-up prompt, tweak note, edit prompt
+
+**Revision**:
+One versioned **Product Image** within a **Refinement** lineage (such as `v1`, `v2`, `v3`), where the currently selected **Revision** is used for card previews and **Batch Export**.
+_Avoid_: Variant, snapshot, iteration
