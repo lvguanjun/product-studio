@@ -8,6 +8,10 @@ A local-first studio for turning raw product photos and mobile screenshots into 
 An uploaded raw product photo or screenshot queued for white-background generation.
 _Avoid_: Input file, raw upload, original photo
 
+**Product Subject**:
+The complete physical item for sale in a **Source Image**—whether a standalone device/accessory or a boxed retail package—including its outer packaging, printed cover graphics, logos, and product condition or specification badges. Printed product artwork on packaging is part of the packaging surface, not a separate **Product Subject**.
+_Avoid_: Main product, cover item, inner product
+
 **Product Image**:
 A generated white-background output image produced from a **Source Image** and persisted on disk.
 _Avoid_: Result, output file, artifact

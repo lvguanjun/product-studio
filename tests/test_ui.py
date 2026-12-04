@@ -282,12 +282,19 @@ def test_builtin_scene_preset_is_single_and_covers_cutouts_and_conditional_frami
     assert "完整居中" in preset["tag"]
     assert "裁切不补全" in preset["tag"]
     assert "镂空" in preset["description"]
+    assert "包装盒" in preset["description"]
+    assert "RB UNIT" in preset["description"]
     prompt = preset["prompt"].lower()
 
     assert "isolate" in prompt
+    assert "product subject" in prompt
+    assert "retail packaging" in prompt
+    assert "printed cover illustrations" in prompt
     assert "interior holes" in prompt
     assert "cutouts" in prompt
     assert "app ui overlays" in prompt
+    assert "rb unit" in prompt
+    assert "condition, edition, refurbishment, and specification badges" in prompt
     assert "locally covered surface" in prompt
     assert "75–80%" in prompt
     assert "contact shadow" in prompt

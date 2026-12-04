@@ -90,18 +90,21 @@ PRESETS: tuple[ScenePreset, ...] = (
         "id": "aliexpress_white",
         "name": "速卖通白底主图",
         "tag": "彻底白底 / 完整居中 / 裁切不补全",
-        "description": "提取商品主体换纯白底（含内部镂空与缝隙），去除截图 UI 与桌面反光色偏；完整商品自动居中 75–80%，局部裁切图严格保留原构图且绝不补全。",
+        "description": "提取完整商品主体换纯白底（含内部镂空与缝隙），保留完整包装盒与商品状态标识（如 RB UNIT），去除截图 UI 与桌面反光色偏；完整商品自动居中 75–80%，局部裁切图严格保留原构图且绝不补全。",
         "prompt": (
-            "Isolate only the main physical product from this image onto a clean, uniform pure solid white (#FFFFFF) studio background for an e-commerce product photo. "
+            "Isolate the complete physical product subject from this image onto a clean, uniform pure solid white (#FFFFFF) studio background for an e-commerce product photo. "
+            "If the item is shown in or as retail packaging (such as a white or colored retail box, carton, or blister pack), the entire packaging—including its outer edges, silhouette, brand text, specs, and printed product artwork on the cover—is the product subject: "
+            "keep the whole box intact with subtle natural edge definition against the pure white background, and never strip away a white box as background or extract printed cover illustrations as separate floating products. "
             "Completely remove all original background surfaces—including both the exterior background and any original background visible through interior holes, cutouts, handles, gaps, and transparent areas—"
-            "as well as any unrelated objects, webpage text, watermarks, app UI overlays, price tags, thumbnails, and mouse cursor arrows. "
-            "If an external overlay or watermark covers part of the product, faithfully restore only that locally covered surface without inventing new features.\n\n"
+            "as well as unrelated objects, store watermarks, app UI overlays (navigation bars, buttons, mouse cursor arrows), price tags, thumbnails, and surrounding webpage text. "
+            "Keep all product condition, edition, refurbishment, and specification badges, labels, or stickers (such as 'RB UNIT', refurbished/used/open-box markers, or capacity/bundle tags), whether printed on the packaging or overlaid on the product photo. "
+            "Only when an external platform UI overlay or store watermark covers part of the product, faithfully restore that locally covered surface without inventing new features.\n\n"
             "Framing:\n"
-            "- If the entire product is clearly visible inside the frame, center it on pure white (#FFFFFF) at about 75–80% of the canvas with balanced white margins, uniform scaling, and a very subtle natural contact shadow beneath it.\n"
-            "- If any part of the product is cropped by the frame edges, shown only partially, or photographed as a close-up detail (or whenever uncertain), preserve the exact original crop, cutoff edges, position, proportions, and framing: "
+            "- If the entire product subject is clearly visible inside the frame, center it on pure white (#FFFFFF) at about 75–80% of the canvas with balanced white margins, uniform scaling, and a very subtle natural contact shadow beneath it.\n"
+            "- If any part of the product subject is cropped by the frame edges, shown only partially, or photographed as a close-up detail (or whenever uncertain), preserve the exact original crop, cutoff edges, position, proportions, and framing: "
             "never outpaint, extend, reconstruct, complete edge-cropped casing/buttons/partial symbols/text, or recenter missing parts, and do not add extra drop shadow.\n\n"
             "Fidelity & lighting:\n"
-            "Strictly preserve the real product's exact shape, proportions, inherent colors, textures, logos, printed/engraved text, numbers, button symbols, and on-device screens; "
+            "Strictly preserve the real product subject's exact shape, proportions, inherent colors, textures, packaging borders, logos, product badges/stickers, printed/engraved text, numbers, button symbols, and on-device screens; "
             "never rewrite, spell-check, invent, or artificially sharpen blurry or cropped characters—authenticity takes priority over sharpness. "
             "Apply clean, even commercial studio lighting with subtle white balance correction to neutralize colored ambient casts or reflections from the original background while keeping true product colors accurate."
         ),
