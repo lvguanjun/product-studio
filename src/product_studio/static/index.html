@@ -318,6 +318,11 @@
         <div class="modal-meta-row">
           <span id="modalMetaText" class="tabular" style="font-size:12px; color:var(--text-3);"></span>
         </div>
+        <details class="modal-prompt-viewer" id="modalPromptViewer" hidden>
+          <summary>查看本次提示词</summary>
+          <pre id="modalPromptText"></pre>
+          <button class="btn btn-sm" id="modalCopyPromptBtn" type="button" onclick="copyComparePrompt()">复制提示词</button>
+        </details>
       </div>
       <div class="modal-foot-row">
         <div class="modal-nav-group" id="modalNavGroup">

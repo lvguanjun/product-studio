@@ -288,6 +288,17 @@ async def list_history(
     return JSONResponse({"items": image_store.list_history(limit=limit)})
 
 
+@router.get("/api/sources/{filename}")
+async def get_source_image(
+    filename: str,
+    image_store: Annotated[ProductImageStore, Depends(get_image_store)],
+) -> FileResponse:
+    source_path = image_store.resolve_source_image(filename)
+    if source_path is None:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(source_path, media_type="image/jpeg")
+
+
 class ZipRequest(BaseModel):
     filenames: list[str]
 

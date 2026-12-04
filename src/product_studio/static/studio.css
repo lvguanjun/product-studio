@@ -1659,6 +1659,7 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
 
 .slider-stage {
   position: relative;
+  flex-shrink: 0;
   width: 100%;
   max-width: 620px;
   aspect-ratio: 1 / 1;
@@ -1735,6 +1736,27 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
 
 .slider-range[hidden] {
   display: none !important;
+}
+
+.modal-prompt-viewer {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+}
+
+.modal-prompt-viewer summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.modal-prompt-viewer pre {
+  margin: 10px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: inherit;
 }
 
 .modal-foot-row {
@@ -2247,7 +2269,7 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
     flex: 1;
     overscroll-behavior: contain;
     padding: 12px 14px;
-    justify-content: center;
+    justify-content: safe center;
   }
 
   #compareModal .modal-inspect-row {

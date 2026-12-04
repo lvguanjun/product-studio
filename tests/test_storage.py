@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import zipfile
 from datetime import UTC, datetime
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
@@ -88,6 +89,8 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
 ) -> None:
     store = ProductImageStore(tmp_path / "outputs")
     image_bytes = b"\x89PNG\r\n\x1a\nfake-image"
+    source_image_bytes = b"\xff\xd8\xfffake-source-image"
+    source_id = sha256(source_image_bytes).hexdigest()
 
     meta = store.save_product_image(
         ProductImageWrite(
@@ -97,6 +100,8 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
             mime_type="image/png",
             output_size="1000x1000",
             source_filename="SKU 42 / hero!.jpg",
+            source_image_bytes=source_image_bytes,
+            prompt="保持包装\n保留  文字",
             model="gpt-image-2.5-sunburst",
             quality="medium",
             elapsed=1.25,
@@ -116,6 +121,9 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
     assert meta["url"] == "/api/outputs/a1b2c3d4e5f6_hero_white.png"
     assert meta["mime"] == "image/png"
     assert meta["output_size"] == "1000x1000"
+    assert meta["source_id"] == source_id
+    assert meta["source_url"] == f"/api/sources/{source_id}.jpg"
+    assert meta["prompt"] == "保持包装\n保留  文字"
     assert meta["cost_usd"] == pytest.approx(0.021289, abs=1e-6)
     assert meta["cost_source"] == "usage"
     assert meta["key_fingerprint"] == "deadbeef1234"
@@ -124,8 +132,12 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
     saved_img = store.output_dir / meta["filename"]
     saved_json = store.output_dir / "a1b2c3d4e5f6.json"
     assert saved_img.read_bytes() == image_bytes
+    assert (store.output_dir / ".sources" / f"{source_id}.jpg").read_bytes() == (
+        source_image_bytes
+    )
     assert json.loads(saved_json.read_text(encoding="utf-8")) == meta
     assert sorted(p.name for p in store.output_dir.iterdir()) == [
+        ".sources",
         "a1b2c3d4e5f6.json",
         "a1b2c3d4e5f6_hero_white.png",
     ]

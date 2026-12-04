@@ -123,6 +123,8 @@ def test_history_backfills_export_filename_for_legacy_records(
     items = response.json()["items"]
     assert len(items) == 1
     assert items[0]["export_filename"] == "lamp_white.png"
+    assert "source_url" not in items[0]
+    assert "prompt" not in items[0]
 
 
 def test_download_zip_skips_occupied_numeric_suffix_without_overwriting(
@@ -201,3 +203,67 @@ def test_output_download_and_zip_reject_hidden_and_traversal_paths(
         headers=auth_headers,
     )
     assert zip_resp.status_code == 404
+
+
+def test_source_images_require_auth_and_stay_out_of_history_and_exports(
+    tmp_path: Path,
+    make_client: ClientFactory,
+    auth_headers: dict[str, str],
+) -> None:
+    sources_dir = tmp_path / ".sources"
+    sources_dir.mkdir()
+    source_filename = f"{'a' * 64}.jpg"
+    source_path = sources_dir / source_filename
+    source_bytes = b"\xff\xd8\xffsource-jpeg"
+    source_path.write_bytes(source_bytes)
+    product_filename = "abcdef012345_lamp_white.png"
+    product_path = tmp_path / product_filename
+    product_path.write_bytes(b"product")
+    (sources_dir / "hidden.json").write_text(
+        json.dumps({"filename": product_filename}), encoding="utf-8"
+    )
+    (sources_dir / f"{'b' * 64}.jpg").symlink_to(source_path)
+    (sources_dir / f"{'c' * 64}.jpg").symlink_to(product_path)
+    (sources_dir / "unhashed.jpg").write_bytes(source_bytes)
+    client = make_client(None)
+
+    url = f"/api/sources/{source_filename}"
+    assert client.get(url).status_code == 401
+    response = client.get(url, headers=auth_headers)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "image/jpeg"
+    assert response.content == source_bytes
+
+    for invalid in (
+        f"{'b' * 64}.jpg",
+        f"{'c' * 64}.jpg",
+        f"{'d' * 64}.jpg",
+        f"{'a' * 64}%00.jpg",
+        f"{'a' * 64}.png",
+        f"%2e%2e%2f{source_filename}",
+        f"%2e%2e%5c{source_filename}",
+        "unhashed.jpg",
+    ):
+        assert (
+            client.get(f"/api/sources/{invalid}", headers=auth_headers).status_code
+            == 404
+        )
+
+    assert client.get("/api/history", headers=auth_headers).json() == {"items": []}
+    source_names = [source_filename, f".sources/{source_filename}"]
+    for name in source_names:
+        assert (
+            client.get(f"/api/outputs/{name}", headers=auth_headers).status_code == 404
+        )
+    zipped = client.post(
+        "/api/download-zip",
+        json={"filenames": [*source_names, product_filename]},
+        headers=auth_headers,
+    )
+    assert zipped.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zipped.content)) as archive:
+        assert archive.namelist() == ["lamp_white.png"]
+
+    moved_dir = sources_dir.rename(tmp_path / "moved_sources")
+    sources_dir.symlink_to(moved_dir, target_is_directory=True)
+    assert client.get(url, headers=auth_headers).status_code == 404

@@ -447,6 +447,8 @@ class ProductImageGenerator:
                 mime_type=encoded.mime_type,
                 output_size=encoded.output_size,
                 source_filename=request.source_filename,
+                source_image_bytes=upstream_request.image_bytes,
+                prompt=upstream_request.prompt,
                 model=request.model,
                 quality=request.quality,
                 elapsed=elapsed,

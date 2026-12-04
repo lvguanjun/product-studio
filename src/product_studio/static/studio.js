@@ -29,7 +29,7 @@ let historyItems = [];
 let inspectBg = "white";
 let safeFrameOn = false;
 let activeCompareUid = null;
-let activeCompareMode = "queue";
+let activeCompareMode = "batch";
 let activeDialogResolver = null;
 let activeDialogMode = "confirm";
 let pendingUndoAction = null;
@@ -1147,12 +1147,12 @@ function handleControllerChange(snapshot, event) {
       patchCardElement(item, snapshot.generationDisabled);
       if (
         event.detail.reason === "preview_ready" &&
-        activeCompareMode === "queue" &&
+        activeCompareMode === "batch" &&
         activeCompareUid === item.uid &&
         document.getElementById("compareModal").classList.contains("open") &&
         item.result
       ) {
-        renderCompareModalForQueue(item);
+        renderCompareSource(item.previewUrl);
       }
     }
   } else if (event.type === "balance") {
@@ -1339,45 +1339,83 @@ async function triggerPrimaryExport() {
   }
 }
 
-function applyCompareModalSingleMode(stage) {
-  stage.classList.add("single-mode");
-  document.getElementById("compareSlider").hidden = true;
-  document.getElementById("modalOrigImg").src = BLANK_IMG;
-  document.getElementById("sliderAfterWrap").style.clipPath = "inset(0 0 0 0%)";
+function renderCompareSource(sourceUrl) {
+  document.getElementById("sliderStage").classList.toggle("single-mode", !sourceUrl);
+  document.getElementById("compareSlider").hidden = !sourceUrl;
+  document.getElementById("modalOrigImg").src = sourceUrl || BLANK_IMG;
+  updateSlider(sourceUrl ? 50 : 0);
 }
 
-function renderCompareModalForQueue(item) {
-  const list = batchController.getCompletedItems();
-  const idx = list.findIndex((entry) => entry.uid === item.uid);
-  activeCompareUid = item.uid;
-  activeCompareMode = "queue";
+function renderComparePrompt(prompt) {
+  const viewer = document.getElementById("modalPromptViewer");
+  const hasPrompt = typeof prompt === "string" && prompt.length > 0;
+  viewer.open = false;
+  viewer.hidden = !hasPrompt;
+  document.getElementById("modalPromptText").textContent = hasPrompt ? prompt : "";
+}
 
-  const stage = document.getElementById("sliderStage");
-  const hasSourcePreview = BatchController.hasReadySourcePreview(item);
-  document.getElementById("modalTitle").textContent = `${item.name}（${idx + 1}/${list.length}）`;
-  document.getElementById("modalResultImg").src = `${item.result.url}?t=${item.result.created_at}`;
+function renderCompareModal({ name, index, count, productImage, productUrl, sourceUrl }) {
+  document.getElementById("modalTitle").textContent = `${name}（${index + 1}/${count}）`;
+  document.getElementById("modalResultImg").src = productUrl;
   document.getElementById("modalMetaText").textContent = BatchController.formatResultSummary(
-    item.result
+    productImage
   );
-  if (hasSourcePreview) {
-    stage.classList.remove("single-mode");
-    document.getElementById("compareSlider").hidden = false;
-    document.getElementById("modalOrigImg").src = item.previewUrl;
-    updateSlider(50);
-  } else {
-    applyCompareModalSingleMode(stage);
-  }
+  renderCompareSource(sourceUrl);
+  renderComparePrompt(productImage.prompt);
 
   const dl = document.getElementById("modalDownloadLink");
-  dl.href = item.result.url;
-  dl.download = BatchController.deriveExportFilename(item.result);
+  dl.href = productImage.url;
+  dl.download = BatchController.deriveExportFilename(productImage);
 
   const prevBtn = document.getElementById("modalPrevBtn");
   const nextBtn = document.getElementById("modalNextBtn");
-  prevBtn.hidden = list.length <= 1;
-  nextBtn.hidden = list.length <= 1;
-  prevBtn.disabled = idx <= 0;
-  nextBtn.disabled = idx >= list.length - 1;
+  prevBtn.hidden = count <= 1;
+  nextBtn.hidden = count <= 1;
+  prevBtn.disabled = index <= 0;
+  nextBtn.disabled = index >= count - 1;
+}
+
+function renderCompareModalForBatch(item) {
+  const completed = batchController.getCompletedItems();
+  activeCompareUid = item.uid;
+  activeCompareMode = "batch";
+  renderCompareModal({
+    name: item.name,
+    index: completed.findIndex((entry) => entry.uid === item.uid),
+    count: completed.length,
+    productImage: item.result,
+    productUrl: `${item.result.url}?t=${item.result.created_at}`,
+    sourceUrl: BatchController.hasReadySourcePreview(item) ? item.previewUrl : null,
+  });
+}
+
+function copyPromptWithSelection(promptElement) {
+  const selection = window.getSelection();
+  if (!selection) return false;
+  const range = document.createRange();
+  range.selectNodeContents(promptElement);
+  selection.removeAllRanges();
+  selection.addRange(range);
+  try {
+    return document.execCommand("copy");
+  } finally {
+    selection.removeAllRanges();
+  }
+}
+
+async function copyComparePrompt() {
+  const promptElement = document.getElementById("modalPromptText");
+  if (!promptElement.textContent) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(promptElement.textContent);
+    } else if (!copyPromptWithSelection(promptElement)) {
+      throw new Error("Copy unavailable");
+    }
+    showToast("已复制提示词");
+  } catch {
+    showToast("无法自动复制，请选择提示词文字手动复制");
+  }
 }
 
 function handleCompareModalKeyDown(event) {
@@ -1403,48 +1441,29 @@ function handleCompareModalKeyDown(event) {
 function openCompareModal(uid) {
   const item = batchController.findItem(uid);
   if (!item || !item.result) return;
-  const returnFocus = document.activeElement;
-  toggleBalancePopover(false);
-  renderCompareModalForQueue(item);
-  const modal = document.getElementById("compareModal");
-  modal.classList.add("open");
-  overlayStack.open({
-    id: "compare-modal",
-    container: modal,
-    returnFocus,
-    initialFocus: () => document.getElementById("closeModalBtn"),
-    onDismiss: () => closeModal(),
-    onKeyDown: handleCompareModalKeyDown,
-  });
+  renderCompareModalForBatch(item);
+  showCompareModal();
 }
 
 function openHistoryPreviewModal(index) {
   const item = historyItems[index];
   if (!item) return;
-  const returnFocus = document.activeElement;
-  toggleBalancePopover(false);
   activeCompareMode = "history";
   activeCompareUid = String(index);
+  renderCompareModal({
+    name: item.orig_name,
+    index,
+    count: historyItems.length,
+    productImage: item,
+    productUrl: item.url,
+    sourceUrl: item.source_url,
+  });
+  showCompareModal();
+}
 
-  const stage = document.getElementById("sliderStage");
-  applyCompareModalSingleMode(stage);
-  document.getElementById("modalTitle").textContent = `${item.orig_name}（${index + 1}/${
-    historyItems.length
-  }）`;
-  document.getElementById("modalResultImg").src = item.url;
-  document.getElementById("modalMetaText").textContent = BatchController.formatResultSummary(item);
-
-  const dl = document.getElementById("modalDownloadLink");
-  dl.href = item.url;
-  dl.download = BatchController.deriveExportFilename(item);
-
-  const prevBtn = document.getElementById("modalPrevBtn");
-  const nextBtn = document.getElementById("modalNextBtn");
-  prevBtn.hidden = historyItems.length <= 1;
-  nextBtn.hidden = historyItems.length <= 1;
-  prevBtn.disabled = index <= 0;
-  nextBtn.disabled = index >= historyItems.length - 1;
-
+function showCompareModal() {
+  const returnFocus = document.activeElement;
+  toggleBalancePopover(false);
   const modal = document.getElementById("compareModal");
   const isAlreadyOpen = modal.classList.contains("open");
   modal.classList.add("open");
@@ -1467,7 +1486,7 @@ function stepCompareModal(delta) {
   const list = batchController.getCompletedItems();
   const idx = list.findIndex((entry) => entry.uid === activeCompareUid);
   const nextIdx = idx + delta;
-  if (nextIdx >= 0 && nextIdx < list.length) renderCompareModalForQueue(list[nextIdx]);
+  if (nextIdx >= 0 && nextIdx < list.length) renderCompareModalForBatch(list[nextIdx]);
 }
 
 function updateSlider(val) {
@@ -1483,6 +1502,7 @@ function closeModal() {
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
   activeCompareUid = null;
+  renderComparePrompt();
   overlayStack.close("compare-modal");
 }
 
@@ -1584,6 +1604,10 @@ function toggleExportMenu(forceState) {
 
 function bindStudioEvents() {
   const sliderStageEl = document.getElementById("sliderStage");
+  const compareSourceImage = document.getElementById("modalOrigImg");
+  compareSourceImage.addEventListener("error", () => {
+    if (compareSourceImage.src !== BLANK_IMG) renderCompareSource(null);
+  });
   let isDraggingSlider = false;
 
   function updateSliderFromPointer(clientX) {

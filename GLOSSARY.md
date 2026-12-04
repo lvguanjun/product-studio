@@ -5,7 +5,7 @@ A local-first studio for turning raw product photos and mobile screenshots into 
 ## Language
 
 **Source Image**:
-An uploaded raw product photo or screenshot queued for white-background generation.
+An uploaded product photo or screenshot submitted for white-background generation and retained alongside its generated **Product Images** for side-by-side comparison and troubleshooting.
 _Avoid_: Input file, raw upload, original photo
 
 **Product Subject**:
@@ -21,7 +21,7 @@ The current in-browser working set of **Source Images** and their generated **Pr
 _Avoid_: Queue, list, job
 
 **History**:
-Previously generated **Product Images** persisted on disk across sessions, browsed outside the current **Batch**.
+Previously generated **Product Images** persisted on disk across sessions, browsed outside the current **Batch** alongside their retained **Source Images** and generation context when available.
 _Avoid_: Archive, logs
 
 **Batch Export**:

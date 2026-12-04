@@ -1011,6 +1011,8 @@ def test_controller_folder_export_zip_export_and_single_export_orchestration() -
                   filename: `aaaaaaaaaaaa_${file.name}`,
                   export_filename: file.exportName,
                   url: `/api/download/${file.name}`,
+                  source_url: `/api/sources/source-for-${file.name}.jpg`,
+                  prompt: "Pure white",
                   created_at: 1,
                   cost_usd: 0.04,
                 },
@@ -1027,7 +1029,7 @@ def test_controller_folder_export_zip_export_and_single_export_orchestration() -
             async fetchExportBlob(item) {
               if (item.name === "fetch_fail.png") throw new Error("HTTP 500");
               if (item.name === "disk_fail.png") return "write-fail";
-              return "bytes:" + item.name;
+              return "bytes:" + item.result.url;
             },
             async exportZip(filenames) {
               zipCalls.push(filenames);
@@ -1180,8 +1182,8 @@ def test_controller_folder_export_zip_export_and_single_export_orchestration() -
     assert result["folderRes"]["total"] == 4
     assert result["folderRes"]["folderName"] == "AliExpressMain"
     assert result["written"] == {
-        "mug_white_2.png": "bytes:solo.png",
-        "mug_white_3.png": "bytes:second_mug.png",
+        "mug_white_2.png": "bytes:/api/download/solo.png",
+        "mug_white_3.png": "bytes:/api/download/second_mug.png",
     }
     assert result["removed"] == ["disk_white.png"]
     assert len(result["progressSnapshots"]) == 4

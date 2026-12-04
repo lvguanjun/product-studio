@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import io
+import json
 import struct
 import threading
 from pathlib import Path
@@ -117,6 +118,7 @@ def test_generate_accepts_heic_source_image_and_exports_standard_format(
     api_env: dict[str, str],
     make_client: ClientFactory,
     fake_upstream_transport: FakeUpstreamTransport,
+    tmp_path: Path,
 ) -> None:
     client = make_client(None)
     output_png = _encode_image(Image.new("RGB", (64, 64), (255, 255, 255)), fmt="PNG")
@@ -127,7 +129,7 @@ def test_generate_accepts_heic_source_image_and_exports_standard_format(
         "/api/generate",
         headers=api_env,
         files={"file": ("IMG_0012.HEIC", heic_source_image, "")},
-        data={"prompt": "white background", "export_format": "png"},
+        data={"prompt": "  白底\n保留  包装  ", "export_format": "png"},
     )
 
     assert resp.status_code == 200
@@ -141,6 +143,42 @@ def test_generate_accepts_heic_source_image_and_exports_standard_format(
     uploaded_image = Image.open(io.BytesIO(sent.image_bytes))
     assert uploaded_image.format == "JPEG"
     assert uploaded_image.size == (2048, 1024)
+
+    source_path = tmp_path / ".sources" / f"{body['source_id']}.jpg"
+    first_stat = source_path.stat()
+    assert source_path.read_bytes() == sent.image_bytes
+    assert sent.image_bytes != heic_source_image
+    audit_fields = ("source_id", "source_url", "prompt")
+    audit = {field: body[field] for field in audit_fields}
+    assert audit["prompt"] == sent.prompt == "白底\n保留  包装"
+    sidecar = json.loads((tmp_path / f"{body['id']}.json").read_text(encoding="utf-8"))
+    assert {field: sidecar[field] for field in audit_fields} == audit
+    source_response = client.get(audit["source_url"], headers=api_env)
+    assert source_response.status_code == 200
+    assert source_response.content == sent.image_bytes
+
+    repeated = client.post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("renamed.heic", heic_source_image, "")},
+        data={"prompt": "第二次生成", "export_size": "native"},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["source_id"] == audit["source_id"]
+    assert repeated.json()["prompt"] == "第二次生成"
+    assert list(source_path.parent.iterdir()) == [source_path]
+    assert source_path.stat().st_ino == first_stat.st_ino
+    assert source_path.stat().st_mtime_ns == first_stat.st_mtime_ns
+
+    history = client.get("/api/history", headers=api_env).json()["items"]
+    first_record = next(item for item in history if item["id"] == body["id"])
+    assert {field: first_record[field] for field in audit_fields} == audit
+    source_path.unlink()
+    history = client.get("/api/history", headers=api_env).json()["items"]
+    assert len(history) == 2
+    assert all(not item.get("source_url") for item in history)
+    assert all(item["source_id"] == audit["source_id"] for item in history)
+    assert {item["prompt"] for item in history} == {"白底\n保留  包装", "第二次生成"}
 
 
 def test_preview_endpoint_transcodes_heic_statelessly_with_1200px_cap_and_srgb(

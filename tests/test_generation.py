@@ -74,7 +74,15 @@ async def test_generator_runs_full_product_image_pipeline_and_persists_output(
         "total_tokens": 1506,
     }
     transport = FakeUpstreamTransport()
-    transport.set_image_response(output_png, usage=usage)
+    upstream_response = transport.set_image_response(output_png, usage=usage)
+
+    def respond_to_edit(
+        _request: UpstreamImageEditRequest,
+    ) -> UpstreamImageEditResponse:
+        assert not (tmp_path / ".sources").exists()
+        return upstream_response
+
+    transport.set_handler(respond_to_edit)
     generator = ProductImageGenerator(
         image_store=image_store,
         ledger=ledger,
@@ -122,6 +130,45 @@ async def test_generator_runs_full_product_image_pipeline_and_persists_output(
         (tmp_path / f"{payload['id']}.json").read_text(encoding="utf-8")
     )
     assert persisted["export_filename"] == "SKU-01_white.png"
+    assert payload["prompt"] == persisted["prompt"] == sent.prompt
+    assert payload["source_id"] == persisted["source_id"]
+    source_path = tmp_path / ".sources" / f"{persisted['source_id']}.jpg"
+    assert source_path.read_bytes() == sent.image_bytes
+
+
+@pytest.mark.anyio
+async def test_cancelled_generation_does_not_persist_a_source_image(
+    tmp_path: Path,
+) -> None:
+    dispatched = asyncio.Event()
+
+    async def wait_for_upstream(
+        _request: UpstreamImageEditRequest,
+    ) -> UpstreamImageEditResponse:
+        dispatched.set()
+        await asyncio.Future()
+        raise AssertionError("Expected the generation to be cancelled")
+
+    image_store = ProductImageStore(tmp_path)
+    generator = ProductImageGenerator(
+        image_store=image_store,
+        ledger=BalanceLedger(
+            tmp_path, config_loader=lambda: BalanceConfig(monthly_budget_usd=25.0)
+        ),
+        upstream_gate=UpstreamGate(UpstreamGateConfig(max_concurrency=1, ipm_limit=0)),
+        upstream_transport=FakeUpstreamTransport([wait_for_upstream]),
+        config_loader=lambda: GatewayConfig(api_key="sk-test"),
+    )
+    task = asyncio.create_task(generator.generate(_make_request()))
+    try:
+        await asyncio.wait_for(dispatched.wait(), timeout=3)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert not (tmp_path / ".sources").exists()
+    assert image_store.list_history() == []
 
 
 class _FakeClock:
@@ -201,6 +248,7 @@ async def test_generator_rejects_empty_and_corrupt_source_images(
         await generator.generate(_make_request(source_bytes=b"not-an-image"))
     assert corrupt_exc.value.status_code == 400
     assert transport.requests == []
+    assert not (tmp_path / ".sources").exists()
 
 
 @pytest.mark.anyio
@@ -253,6 +301,7 @@ async def test_generator_enforces_balance_precheck_and_under_slot_recheck(
     assert recheck_exc.value.status_code == 402
     assert checks == 2
     assert transport.requests == []
+    assert not (tmp_path / ".sources").exists()
 
 
 @pytest.mark.anyio
@@ -375,6 +424,7 @@ async def test_generator_classifies_upstream_errors_and_retries_429(
     assert quota_exc.value.code == "INSUFFICIENT_QUOTA"
     assert quota_exc.value.headers is None
     assert len(quota_transport.requests) == 1
+    assert not (tmp_path / ".sources").exists()
 
     queue_gen, _ = build_generator(
         [

@@ -9,13 +9,15 @@ import uuid
 import zipfile
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 INTERNAL_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{12}_(.+)$", re.IGNORECASE)
+SOURCE_FILENAME_RE = re.compile(r"[0-9a-f]{64}\.jpg")
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def atomic_write_bytes(path: Path, data: bytes, *, replace: bool = True) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     temp_path = target.with_name(
@@ -23,10 +25,12 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
     )
     try:
         temp_path.write_bytes(data)
-        os.replace(temp_path, target)
-    except BaseException:
+        if replace:
+            os.replace(temp_path, target)
+        else:
+            os.link(temp_path, target)
+    finally:
         temp_path.unlink(missing_ok=True)
-        raise
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
@@ -82,6 +86,8 @@ class ProductImageWrite:
     mime_type: str
     output_size: str
     source_filename: str | None
+    source_image_bytes: bytes
+    prompt: str
     model: str
     quality: str
     elapsed: float
@@ -104,6 +110,24 @@ def _sanitize_source_stem(orig_name: str | None) -> str:
     return safe_stem
 
 
+def _resolve_contained_file(directory: Path, filename: str) -> Path | None:
+    candidate = directory / filename
+    try:
+        if candidate.is_symlink():
+            return None
+        resolved = candidate.resolve(strict=True)
+        if resolved.parent == directory.resolve() and resolved.is_file():
+            return resolved
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _source_image_reference(source_id: str) -> tuple[str, str]:
+    filename = f"{source_id}.jpg"
+    return filename, f"/api/sources/{filename}"
+
+
 class ProductImageStore:
     def __init__(self, output_dir: Path) -> None:
         self._output_dir = Path(output_dir)
@@ -116,6 +140,8 @@ class ProductImageStore:
         safe_stem = _sanitize_source_stem(write.source_filename)
         saved_name = f"{write.item_id}_{safe_stem}_white.{write.ext}"
         export_name = f"{safe_stem}_white.{write.ext}"
+        source_id = sha256(write.source_image_bytes).hexdigest()
+        source_filename, source_url = _source_image_reference(source_id)
 
         meta: dict[str, Any] = {
             "id": write.item_id,
@@ -135,10 +161,47 @@ class ProductImageStore:
             "key_fingerprint": write.key_fingerprint,
             "preprocess": write.preprocess,
             "created_at": write.created_at,
+            "source_id": source_id,
+            "source_url": source_url,
+            "prompt": write.prompt,
         }
-        atomic_write_bytes(self._output_dir / saved_name, write.image_bytes)
-        atomic_write_json(self._output_dir / f"{write.item_id}.json", meta)
+        image_path = self._output_dir / saved_name
+        sidecar_path = self._output_dir / f"{write.item_id}.json"
+        atomic_write_bytes(image_path, write.image_bytes)
+        try:
+            atomic_write_json(sidecar_path, meta)
+            self._retain_source_image(source_filename, write.source_image_bytes)
+        except OSError:
+            sidecar_path.unlink(missing_ok=True)
+            image_path.unlink(missing_ok=True)
+            raise
         return meta
+
+    def _retain_source_image(self, filename: str, image_bytes: bytes) -> None:
+        source_path = self._source_image_path(filename)
+        if source_path is None:
+            raise OSError("Invalid Source Image path")
+        if self.resolve_source_image(filename) is not None:
+            return
+        try:
+            atomic_write_bytes(source_path, image_bytes, replace=False)
+        except FileExistsError:
+            if self.resolve_source_image(filename) is None:
+                raise
+
+    def resolve_source_image(self, filename: str) -> Path | None:
+        source_path = self._source_image_path(filename)
+        if source_path is None:
+            return None
+        return _resolve_contained_file(source_path.parent, source_path.name)
+
+    def _source_image_path(self, filename: str) -> Path | None:
+        if not SOURCE_FILENAME_RE.fullmatch(filename):
+            return None
+        sources_dir = self._output_dir / ".sources"
+        if sources_dir.is_symlink():
+            return None
+        return sources_dir / filename
 
     def resolve_product_image(self, filename: str) -> ResolvedProductImage | None:
         if (
@@ -150,18 +213,8 @@ class ProductImageStore:
             or filename.startswith(".")
         ):
             return None
-        if not self._output_dir.exists():
-            return None
-
-        base_dir = self._output_dir.resolve()
-        candidate = self._output_dir / filename
-        if candidate.is_symlink():
-            return None
-        try:
-            resolved = candidate.resolve(strict=True)
-        except OSError:
-            return None
-        if resolved.parent != base_dir or not resolved.is_file():
+        resolved = _resolve_contained_file(self._output_dir, filename)
+        if resolved is None:
             return None
         return ResolvedProductImage(
             path=resolved,
@@ -204,7 +257,15 @@ class ProductImageStore:
             records.append(record)
 
         records.sort(key=lambda item: item.get("created_at", 0), reverse=True)
-        return records[:limit]
+        history = records[:limit]
+        for record in history:
+            record.pop("source_url", None)
+            source_id = record.get("source_id")
+            if isinstance(source_id, str):
+                source_filename, source_url = _source_image_reference(source_id)
+                if self.resolve_source_image(source_filename) is not None:
+                    record["source_url"] = source_url
+        return history
 
     def build_zip_export(self, filenames: Sequence[str]) -> io.BytesIO | None:
         zip_buffer = io.BytesIO()

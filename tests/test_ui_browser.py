@@ -533,11 +533,12 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
             JSON.stringify({
               filename: "aaaaaaaaaaaa_item_white.png",
               export_filename: "item_white.png",
-              url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
+              url: "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7#product",
               created_at: 1,
               output_size: "1000x1000",
               size_kb: 10.0,
               cost_usd: 0.04,
+              prompt: "批量生成\\n保留文字",
             }),
             { status: 200, headers: { "Content-Type": "application/json" } }
           );
@@ -545,7 +546,8 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         return null;
       };
       const dt = new DataTransfer();
-      dt.items.add(new File([new Uint8Array([137, 80, 78, 71])], "item.png", { type: "image/png" }));
+      const gif = Uint8Array.from(atob("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"), (char) => char.charCodeAt(0));
+      dt.items.add(new File([gif], "item.gif", { type: "image/gif" }));
       const dropEvent = new Event("drop", { bubbles: true, cancelable: true });
       Object.defineProperty(dropEvent, "dataTransfer", { value: dt });
       document.getElementById("dropzone").dispatchEvent(dropEvent);
@@ -559,6 +561,13 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
       compareTrigger.focus();
       compareTrigger.click();
       await waitFrame();
+      const batchViewer = document.getElementById("modalPromptViewer");
+      const batchPromptCollapsed = !batchViewer.hidden && !batchViewer.open;
+      batchViewer.querySelector("summary").click();
+      const batchPromptMatches =
+        batchViewer.open && document.getElementById("modalPromptText").textContent === "批量生成\\n保留文字";
+      const batchComparesLocalSource = !document.getElementById("compareSlider").hidden &&
+        document.getElementById("modalOrigImg").src.startsWith("blob:");
       const compareCloseBtn = document.getElementById("closeModalBtn");
       compareCloseBtn.focus();
 
@@ -604,6 +613,9 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         drawerClosed,
         unlockedAfterDrawerClose,
         focusRestoredToDrawerTrigger,
+        batchPromptCollapsed,
+        batchPromptMatches,
+        batchComparesLocalSource,
         focusBackInCompare,
         compareStillOpen,
         compareClosed,
@@ -639,6 +651,9 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         "drawerClosed": True,
         "unlockedAfterDrawerClose": True,
         "focusRestoredToDrawerTrigger": "advancedSettingsBtn",
+        "batchPromptCollapsed": True,
+        "batchPromptMatches": True,
+        "batchComparesLocalSource": True,
         "focusBackInCompare": "closeModalBtn",
         "compareStillOpen": True,
         "compareClosed": True,
@@ -648,4 +663,114 @@ def test_nested_overlay_focus_restoration_escape_and_scroll_lock_in_browser(
         "balanceClosed": True,
         "balanceUnlocked": True,
         "focusBackToBalanceTrigger": "balanceStatus",
+    }
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_history_compares_retained_source_and_discloses_exact_submitted_prompt(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    probe_js = r"""
+      const pixel = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+      const sourceUrl = `${pixel}#source`;
+      const productUrl = `${pixel}#product`;
+      const prompt = "保持包装\n保留  文字 <b>字样</b>";
+      const base = { url: productUrl, output_size: "1000x1000", created_at: 1 };
+      window.__testFetchOverride = async (url) => url.startsWith("/api/history")
+        ? Response.json({ items: [
+            { ...base, orig_name: "手机.heic", source_url: sourceUrl, prompt },
+            { ...base, orig_name: "源图已删除.png", prompt: "保留标签" },
+            { ...base, orig_name: "旧记录.jpg" },
+          ] })
+        : null;
+      let copied;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: { async writeText(value) { copied = value; } },
+      });
+      document.getElementById("tabHistory").click();
+      const historyGrid = document.getElementById("historyGrid");
+      const historyDeadline = Date.now() + 3000;
+      while (!historyGrid.querySelector(".img-pane-trigger") && Date.now() < historyDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const trigger = historyGrid.querySelector(".img-pane-trigger");
+      if (!trigger) throw new Error(historyGrid.textContent);
+      trigger.focus();
+      trigger.click();
+      const byId = (id) => document.getElementById(id);
+      const stage = byId("sliderStage");
+      const range = byId("compareSlider");
+      const sourceImage = byId("modalOrigImg");
+      const productImage = byId("modalResultImg");
+      await Promise.all([sourceImage.decode(), productImage.decode()]);
+      const comparesImages =
+        !range.hidden && !stage.classList.contains("single-mode") &&
+        sourceImage.src === sourceUrl && productImage.src === productUrl;
+      range.value = "25";
+      range.dispatchEvent(new Event("input", { bubbles: true }));
+      const sliderMoves = byId("sliderAfterWrap").style.clipPath === "inset(0px 0px 0px 25%)";
+      document.querySelector('#compareModal [data-bg="dark"]').click();
+      byId("modalSafeFrameToggle").click();
+      const inspectWorks = stage.dataset.inspectBg === "dark" && stage.dataset.safeFrame === "on";
+
+      const viewer = byId("modalPromptViewer");
+      const text = byId("modalPromptText");
+      const collapsedByDefault = !viewer.hidden && !viewer.open;
+      viewer.querySelector("summary").click();
+      const promptMatches = viewer.open && text.textContent === prompt && !text.querySelector("b");
+      byId("modalCopyPromptBtn").click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      Object.defineProperty(navigator, "clipboard", { value: undefined });
+      let copiedOnHttp;
+      document.execCommand = (command) => {
+        if (command !== "copy") return false;
+        copiedOnHttp = getSelection().toString();
+        return true;
+      };
+      byId("modalCopyPromptBtn").click();
+
+      byId("modalNextBtn").click();
+      const missingSourceKeepsPrompt = range.hidden && stage.classList.contains("single-mode") &&
+        !viewer.hidden && !viewer.open && text.textContent === "保留标签";
+      byId("modalNextBtn").click();
+      const legacyPreview = range.hidden && stage.classList.contains("single-mode") && viewer.hidden;
+      byId("modalPrevBtn").click();
+      byId("modalPrevBtn").click();
+      const comparisonRestored = !range.hidden && !viewer.hidden && !viewer.open &&
+        range.value === "50" && stage.dataset.inspectBg === "dark" && stage.dataset.safeFrame === "on";
+      viewer.querySelector("summary").click();
+      byId("closeModalBtn").click();
+      const closeResetsViewer = viewer.hidden && !viewer.open && text.textContent === "";
+      const focusRestored = document.activeElement === trigger;
+      return {
+        comparesImages, sliderMoves, inspectWorks, collapsedByDefault, promptMatches,
+        copied, copiedOnHttp, missingSourceKeepsPrompt, legacyPreview, comparisonRestored, closeResetsViewer,
+        focusRestored,
+      };
+    """
+    assert _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-history",
+        probe_js,
+    ) == {
+        "comparesImages": True,
+        "sliderMoves": True,
+        "inspectWorks": True,
+        "collapsedByDefault": True,
+        "promptMatches": True,
+        "copied": "保持包装\n保留  文字 <b>字样</b>",
+        "copiedOnHttp": "保持包装\n保留  文字 <b>字样</b>",
+        "missingSourceKeepsPrompt": True,
+        "legacyPreview": True,
+        "comparisonRestored": True,
+        "closeResetsViewer": True,
+        "focusRestored": True,
     }
