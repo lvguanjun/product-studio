@@ -427,6 +427,10 @@
     return matched ? matched[1] : safeName;
   }
 
+  function revisionRootId(revision) {
+    return revision?.root_id || revision?.id;
+  }
+
   function allocateUniqueExportFilename(desiredName, usedLowerNames) {
     const safeName = basenameOf(desiredName) || "product_white.png";
     const lower = safeName.toLowerCase();
@@ -651,6 +655,7 @@
         ? options.previewConcurrency
         : DEFAULT_PREVIEW_CONCURRENCY;
     const listeners = new Set();
+    const refinements = new Map();
 
     let factoryDefaults = { ...DEFAULT_FACTORY_SETTINGS };
     let globalDefaults = { ...factoryDefaults };
@@ -851,6 +856,91 @@
       return items.filter((entry) => entry.status === "done" && entry.result);
     }
 
+    function setActiveRevision(item, revision) {
+      item.activeRevisionId = revision.id ?? null;
+      item.result = revision;
+    }
+
+    function selectRevision(uid, revisionId) {
+      const item = findItem(uid);
+      if (item?.status !== "done") return false;
+      const revision = item.revisions.find((entry) => entry.id === revisionId);
+      if (!revision) return false;
+      if (item.result !== revision) {
+        setActiveRevision(item, revision);
+        emit("item", { uid, reason: "revision_selected" });
+      }
+      return true;
+    }
+
+    function syncRevision(revision) {
+      const rootId = revisionRootId(revision);
+      if (!rootId) return;
+      for (const item of getCompletedItems()) {
+        if (revisionRootId(item.result) !== rootId) continue;
+        if (!item.revisions.some((entry) => entry.id === revision.id)) {
+          item.revisions = [...item.revisions, revision];
+        }
+        selectRevision(item.uid, revision.id);
+      }
+    }
+
+    function getRefinementState(rootId) {
+      return {
+        refining: false,
+        refineDraft: "",
+        refineError: "",
+        ...refinements.get(rootId),
+      };
+    }
+
+    async function runRefinement(parent, { edit_instruction, model, quality } = {}) {
+      const rootId = revisionRootId(parent);
+      const instruction = String(edit_instruction || "").trim();
+      if (!parent?.id || !instruction) return { skipped: true, reason: "unavailable" };
+      if (refinements.get(rootId)?.refining) return { skipped: true, reason: "refining" };
+      if (isGenerationDisabled()) return { skipped: true, reason: "disabled" };
+
+      const request = {
+        parent_id: parent.id,
+        edit_instruction: instruction,
+        ...(model ? { model } : {}),
+        ...(quality ? { quality } : {}),
+      };
+      const draft = {
+        refineDraft: String(edit_instruction),
+        refineOptions: { parentId: parent.id, model, quality },
+      };
+      refinements.set(rootId, { ...draft, refining: true });
+      emit("refinement_started", { rootId });
+      let revision;
+      let refineError;
+      try {
+        const response = await adapters.refineImage(request);
+        const data = response?.data || {};
+        if (data.balance) applyBalanceSnapshot(data.balance);
+        if (response?.ok && data.id) {
+          revision = data;
+        } else {
+          refineError = formatFriendlyError(
+            data.detail || "微调失败，请重试。",
+            response?.status,
+            { errorCode: data.code, retryAfterSeconds: response?.retryAfterSeconds }
+          );
+        }
+      } catch (err) {
+        refineError = formatFriendlyError(err?.message || "微调失败，请重试。");
+      }
+      if (revision) {
+        refinements.delete(rootId);
+        syncRevision(revision);
+      } else {
+        refinements.set(rootId, { ...draft, refineError });
+      }
+      emit("refinement_finished", { rootId, revision, refineError });
+      return { ok: Boolean(revision), revision, refineError };
+    }
+
     function abortSourcePreview(item) {
       const queuedIdx = pendingPreviewItems.indexOf(item);
       if (queuedIdx !== -1) {
@@ -967,6 +1057,8 @@
           status: "pending",
           startedAt: null,
           result: null,
+          revisions: [],
+          activeRevisionId: null,
           error: "",
         };
         items.push(item);
@@ -1074,7 +1166,8 @@
           return;
         }
         item.status = "done";
-        item.result = data;
+        item.revisions = [data];
+        setActiveRevision(item, data);
       } catch (err) {
         item.status = "error";
         item.error = formatFriendlyError(err && err.message ? err.message : "未知错误");
@@ -1297,7 +1390,7 @@
       if (isExporting || !supportsFolderExport()) {
         return { mode: "folder", skipped: true };
       }
-      const completed = getCompletedItems();
+      const completed = getCompletedItems().map((item) => ({ ...item }));
       if (completed.length < 2) {
         return { mode: "folder", skipped: true };
       }
@@ -1374,6 +1467,9 @@
       setActiveTab,
       findItem,
       getCompletedItems,
+      selectRevision,
+      getRefinementState,
+      runRefinement,
       addFiles,
       removeItem,
       restoreItem,
@@ -1391,6 +1487,7 @@
 
   return {
     createBatchController,
+    revisionRootId,
     resolvePrimaryExportMode,
     computeToolbarState,
     isPromptModified,

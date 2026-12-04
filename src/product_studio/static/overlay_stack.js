@@ -127,8 +127,9 @@
         closeOptions.restoreFocus !== undefined
           ? Boolean(closeOptions.restoreFocus)
           : resolveBooleanOption(removed.restoreFocus, true);
-      if (wasTop && shouldRestore && canFocus(removed.returnFocusEl)) {
-        removed.returnFocusEl.focus();
+      if (wasTop && shouldRestore) {
+        const target = resolveFocusTarget(removed.returnFocusEl);
+        if (canFocus(target)) target.focus();
       }
       return true;
     }

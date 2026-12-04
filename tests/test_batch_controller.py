@@ -38,6 +38,199 @@ const bc = require({json.dumps(str(BATCH_CONTROLLER_PATH))});
 
 
 @pytest.mark.node
+def test_batch_refinement_branches_from_the_selected_revision() -> None:
+    result = _run_node(
+        """
+        const root = { id: "root", root_id: "root", parent_id: null };
+        const requests = [];
+        let generations = 0;
+        const controller = bc.createBatchController({ adapters: {
+          createObjectUrl: () => "blob:source",
+          generateImage: async () => ({
+            ok: true,
+            data: ++generations === 1 ? root : { id: "new-root", root_id: "new-root" },
+          }),
+          refineImage: async (request) => {
+            requests.push(request);
+            return { ok: true, data: {
+              id: `edit-${requests.length}`, root_id: "root", parent_id: request.parent_id,
+            } };
+          },
+        } });
+        const { added: [{ uid }] } = controller.addFiles([{ name: "mug.png", type: "image/png" }]);
+        const view = () => controller.getSnapshot().items[0];
+        await controller.runItem(uid, { prompt: "White background" });
+        const initial = view();
+        await controller.runRefinement(view().result, { edit_instruction: "  Restore badge  " });
+        const afterFirst = view();
+        controller.selectRevision(uid, "root");
+        const selected = view();
+        await controller.runRefinement(view().result, {
+          edit_instruction: "Keep the box", model: "gpt-image-2.6-sunburst", quality: "high",
+        });
+        const branched = view();
+        await controller.runItem(uid, { prompt: "Fresh generation" });
+        return { initial, afterFirst, selected, branched, requests, regenerated: view() };
+        """
+    )
+    assert [revision["id"] for revision in result["initial"]["revisions"]] == ["root"]
+    assert result["initial"]["activeRevisionId"] == "root"
+    assert result["afterFirst"]["result"]["id"] == "edit-1"
+    assert (
+        result["selected"]["activeRevisionId"]
+        == result["selected"]["result"]["id"]
+        == "root"
+    )
+    assert [
+        (rev["id"], rev["parent_id"]) for rev in result["branched"]["revisions"]
+    ] == [
+        ("root", None),
+        ("edit-1", "root"),
+        ("edit-2", "root"),
+    ]
+    assert (
+        result["branched"]["activeRevisionId"]
+        == result["branched"]["result"]["id"]
+        == "edit-2"
+    )
+    assert result["requests"] == [
+        {"parent_id": "root", "edit_instruction": "Restore badge"},
+        {
+            "parent_id": "root",
+            "edit_instruction": "Keep the box",
+            "model": "gpt-image-2.6-sunburst",
+            "quality": "high",
+        },
+    ]
+    assert result["regenerated"]["activeRevisionId"] == "new-root"
+    assert [rev["id"] for rev in result["regenerated"]["revisions"]] == ["new-root"]
+
+
+@pytest.mark.node
+def test_refinement_guards_each_lineage_and_preserves_failed_drafts_for_retry() -> None:
+    result = _run_node(
+        """
+        const requests = [];
+        const finish = [];
+        const balance = (request_count) => ({
+          configured: true, key_fingerprint: "key", billing_month: "2026-12", request_count,
+        });
+        const controller = bc.createBatchController({ adapters: {
+          createObjectUrl: () => "blob:source",
+          generateImage: async ({ file }) => ({
+            ok: true, data: { id: file.name, root_id: file.name },
+          }),
+          refineImage: (request) => new Promise((resolve) => {
+            requests.push(request);
+            finish.push(resolve);
+          }),
+        } });
+        controller.addFiles([
+          { name: "mug.png", type: "image/png" },
+          { name: "box.png", type: "image/png" },
+        ]);
+        await controller.runBatch({ prompt: "White", rerunAll: true });
+        const [mug, box] = controller.getSnapshot().items;
+        const first = controller.runRefinement(mug.result, { edit_instruction: "Restore badge" });
+        const duplicate = controller.runRefinement(
+          { id: "another-parent", root_id: "mug.png" }, { edit_instruction: "Duplicate" },
+        );
+        const other = controller.runRefinement(box.result, { edit_instruction: "Restore edge" });
+        const inFlight = controller.getRefinementState("mug.png");
+        finish[1]({ ok: true, data: {
+          id: "edited-box", root_id: "box.png", parent_id: "box.png", balance: balance(3),
+        } });
+        await other;
+        finish[0]({ ok: false, status: 429, retryAfterSeconds: 10, data: { balance: balance(2) } });
+        await first;
+        const failure = controller.getRefinementState("mug.png");
+        const activeAfterFailure = controller.getSnapshot().items.map((item) => item.activeRevisionId);
+        const retry = controller.runRefinement(mug.result, { edit_instruction: failure.refineDraft });
+        finish[2]({ ok: true, data: {
+          id: "edited-mug", root_id: "mug.png", parent_id: "mug.png", balance: balance(4),
+        } });
+        await retry;
+        return {
+          duplicate: await duplicate, inFlight, failure, activeAfterFailure, requests,
+          final: controller.getRefinementState("mug.png"),
+          balance: controller.getSnapshot().balance.request_count,
+        };
+        """
+    )
+    assert result["duplicate"] == {"skipped": True, "reason": "refining"}
+    assert result["inFlight"]["refining"]
+    assert not result["failure"]["refining"]
+    assert result["failure"]["refineDraft"] == "Restore badge"
+    assert "10" in result["failure"]["refineError"]
+    assert result["activeAfterFailure"] == ["mug.png", "edited-box"]
+    assert result["requests"] == [
+        {"parent_id": "mug.png", "edit_instruction": "Restore badge"},
+        {"parent_id": "box.png", "edit_instruction": "Restore edge"},
+        {"parent_id": "mug.png", "edit_instruction": "Restore badge"},
+    ]
+    assert result["final"] == {"refining": False, "refineDraft": "", "refineError": ""}
+    assert result["balance"] == 4
+
+
+@pytest.mark.node
+def test_exports_use_active_revisions_at_the_start_of_export() -> None:
+    result = _run_node(
+        """
+        const downloads = [];
+        const zips = [];
+        const written = {};
+        let openFolder;
+        const product = (id, root_id, name) => ({
+          id, root_id, url: `/images/${id}`, filename: `${id}_${name}_white.png`,
+          export_filename: `${name}_white.png`,
+        });
+        const controller = bc.createBatchController({ adapters: {
+          createObjectUrl: () => "blob:source",
+          generateImage: async ({ file }) => ({
+            ok: true, data: product(file.name, file.name, file.name),
+          }),
+          refineImage: async () => ({ ok: true, data: product("mug-edit", "mug", "mug") }),
+          downloadSingle: (...args) => downloads.push(args),
+          exportZip: (filenames) => zips.push(filenames),
+          supportsFolderExport: () => true,
+          fetchExportBlob: (item) => item.result.url,
+          pickDirectory: () => new Promise((resolve) => { openFolder = resolve; }),
+        } });
+        const { added: [mug] } = controller.addFiles([{ name: "mug", type: "image/png" }]);
+        await controller.runBatch({ prompt: "White" });
+        await controller.runRefinement(controller.getCompletedItems()[0].result, {
+          edit_instruction: "Restore badge",
+        });
+        await controller.exportPrimary();
+        controller.addFiles([{ name: "box", type: "image/png" }]);
+        await controller.runBatch({ prompt: "White" });
+        await controller.exportToZip();
+        const saving = controller.exportToFolder();
+        controller.selectRevision(mug.uid, "mug");
+        openFolder({
+          async getFileHandle(name) {
+            return { async createWritable() {
+              return { write: (bytes) => { written[name] = bytes; }, async close() {} };
+            } };
+          },
+        });
+        await saving;
+        await controller.exportToZip();
+        return { downloads, zips, written };
+        """
+    )
+    assert result["downloads"] == [["/images/mug-edit", "mug_white.png"]]
+    assert result["zips"] == [
+        ["mug-edit_mug_white.png", "box_box_white.png"],
+        ["mug_mug_white.png", "box_box_white.png"],
+    ]
+    assert result["written"] == {
+        "mug_white.png": "/images/mug-edit",
+        "box_white.png": "/images/box",
+    }
+
+
+@pytest.mark.node
 def test_pure_toolbar_prompt_dock_drawer_and_cost_derivations() -> None:
     result = _run_node(
         """

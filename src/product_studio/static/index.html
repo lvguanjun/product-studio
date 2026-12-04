@@ -289,6 +289,14 @@
         </div>
       </div>
       <div class="modal-body">
+        <div class="compare-revision-row" id="compareRevisions" hidden>
+          <div class="compare-revision-strip" id="compareRevisionStrip" role="group" aria-label="成品版本"></div>
+          <span id="compareRevisionOrigin"></span>
+        </div>
+        <div class="segmented compare-reference" id="compareReference" role="group" aria-label="对照基准" hidden>
+          <button class="seg-btn" id="compareSourceReference" type="button" aria-pressed="true">对照原图</button>
+          <button class="seg-btn" id="compareParentReference" type="button" aria-pressed="false">对照上一版</button>
+        </div>
         <div class="modal-inspect-row">
           <div class="inspect-group">
             <span class="inspect-label">检视底板</span>
@@ -318,8 +326,30 @@
         <div class="modal-meta-row">
           <span id="modalMetaText" class="tabular" style="font-size:12px; color:var(--text-3);"></span>
         </div>
+        <form class="compare-refinement" id="compareRefinementForm" hidden>
+          <label class="sr-only" for="refinementInstruction">微调指令</label>
+          <input id="refinementInstruction" type="text" placeholder="微调指令，例如：恢复包装上的标签" maxlength="2000" required />
+          <div class="compare-refinement-options">
+            <label class="sr-only" for="refinementModel">微调模型</label>
+            <select id="refinementModel"></select>
+            <label class="sr-only" for="refinementQuality">微调质量</label>
+            <select id="refinementQuality">
+              <option value="">沿用质量</option>
+              <option value="low">低</option>
+              <option value="medium">中</option>
+              <option value="high">高</option>
+            </select>
+            <button class="btn btn-sm btn-primary" id="submitRefinement" type="submit">开始微调</button>
+          </div>
+          <p id="refinementSourceNotice" hidden>未保留原图，本次微调仅参考当前成品图。</p>
+          <p id="refinementStatus" role="status" aria-live="polite" hidden></p>
+        </form>
         <details class="modal-prompt-viewer" id="modalPromptViewer" hidden>
           <summary>查看本次提示词</summary>
+          <div id="modalEditInstruction" hidden>
+            <strong>微调指令</strong>
+            <pre id="modalEditInstructionText"></pre>
+          </div>
           <pre id="modalPromptText"></pre>
           <button class="btn btn-sm" id="modalCopyPromptBtn" type="button" onclick="copyComparePrompt()">复制提示词</button>
         </details>

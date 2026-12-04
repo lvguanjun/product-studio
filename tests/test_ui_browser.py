@@ -268,6 +268,305 @@ def _make_mock_config(global_defaults: dict[str, Any] | None = None) -> dict[str
     }
 
 
+BATCH_REFINEMENT_PROBE = r"""
+      const byId = (id) => document.getElementById(id);
+      const gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+      const pixel = `data:image/gif;base64,${gif}`;
+      const prompt = "Full prompt\nexact  spacing <b>badge</b>";
+      const product = (id, root_id = id, parent_id = null, edit_instruction = null) => ({
+        id, root_id, parent_id, edit_instruction, prompt, url: `${pixel}#${id}`,
+        source_url: `${pixel}#source`, model: "gpt-image-2.6-sunburst", quality: "high",
+        filename: `${id}_product_white.png`, export_filename: "product_white.png",
+        created_at: 1, output_size: "1000x1000",
+      });
+      const waitFor = async (predicate) => {
+        for (let attempt = 0; attempt < 150; attempt++) {
+          if (predicate()) return;
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        throw new Error(`Timed out: ${predicate}`);
+      };
+      const addBatch = async (...names) => {
+        const input = byId("fileInput");
+        const files = new DataTransfer();
+        const bytes = Uint8Array.from(atob(gif), (char) => char.charCodeAt(0));
+        for (const name of names) files.items.add(new File([bytes], name, { type: "image/gif" }));
+        input.files = files.files;
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        document.querySelectorAll('#cardGrid [data-role="single-run"]').forEach((btn) => btn.click());
+        await waitFor(() => document.querySelectorAll("#cardGrid .img-pane-trigger").length === names.length);
+      };
+"""
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_batch_compare_opens_refinement_and_switches_branched_revisions(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-revisions",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const requests = [];
+      const historyRequests = [];
+      window.__testFetchOverride = (url, options) => {
+        if (url === "/api/generate") return Response.json(product("root"));
+        if (url === "/api/refine") {
+          const request = JSON.parse(options.body);
+          requests.push({ ...request, method: options.method });
+          return Response.json(product(`edit-${requests.length}`, "root", request.parent_id,
+            request.edit_instruction));
+        }
+        if (url.startsWith("/api/history")) {
+          return new Promise((resolve) => { historyRequests.push(resolve); });
+        }
+        return null;
+      };
+      let copied;
+      Object.defineProperty(navigator, "clipboard", {
+        value: { async writeText(value) { copied = value; } },
+      });
+      await addBatch("mug.gif");
+      const quickEntry = Array.from(document.querySelectorAll("#cardGrid button"))
+        .find((button) => button.textContent.trim() === "微调");
+      quickEntry.focus();
+      quickEntry.click();
+      const form = byId("compareRefinementForm");
+      const instruction = byId("refinementInstruction");
+      const model = byId("refinementModel");
+      const quality = byId("refinementQuality");
+      const strip = byId("compareRevisionStrip");
+      const selected = () => strip.querySelector('[aria-pressed="true"]')?.textContent;
+      const inherited = [model.value, quality.value];
+      const source = byId("modalOrigImg").src;
+      instruction.value = " Restore badge ";
+      model.value = "gpt-image-2.5-sunburst";
+      quality.value = "low";
+      form.requestSubmit();
+      await waitFor(() => selected() === "v2");
+      strip.querySelector("button").click();
+      const switchedDownload = byId("modalDownloadLink").href;
+      instruction.value = "Keep box";
+      form.requestSubmit();
+      await waitFor(() => selected() === "v3");
+      const sourceByDefault = byId("modalOrigImg").src === source;
+      byId("compareParentReference").click();
+      const comparesActualParent = byId("modalOrigImg").src === `${pixel}#root`;
+      byId("compareSourceReference").click();
+      const backToSource = byId("modalOrigImg").src === source;
+      const viewer = byId("modalPromptViewer");
+      const collapsed = !viewer.open;
+      viewer.querySelector("summary").click();
+      byId("modalCopyPromptBtn").click();
+      await waitFor(() => !!copied);
+      await waitFor(() => historyRequests.length === 2);
+      historyRequests[1](Response.json({ items: [{ ...product("edit-2"), orig_name: "最新版本" }] }));
+      await waitFor(() => byId("historyGrid").textContent.includes("最新版本"));
+      historyRequests[0](Response.json({ items: [{ ...product("edit-1"), orig_name: "较早版本" }] }));
+      await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      const historyShowsLatestRefresh = byId("historyGrid").textContent.includes("最新版本");
+      const cardDownload = document.querySelector("#cardGrid a[download]");
+      const editInstruction = byId("modalEditInstructionText").textContent;
+      byId("closeModalBtn").click();
+      return {
+        requests, inherited, switchedDownload, sourceByDefault, comparesActualParent, backToSource,
+        collapsed, copied, historyShowsLatestRefresh, versions: Array.from(strip.querySelectorAll("button"),
+          (button) => button.textContent), origin: byId("compareRevisionOrigin").textContent,
+        instruction: editInstruction,
+        cardDownload: [cardDownload.href, cardDownload.download],
+        restoredFocus: document.activeElement.textContent.trim() === "微调",
+      };
+        """,
+        width=1280,
+        height=900,
+        mobile=False,
+    )
+    assert result == {
+        "requests": [
+            {
+                "method": "POST",
+                "parent_id": "root",
+                "edit_instruction": "Restore badge",
+                "model": "gpt-image-2.5-sunburst",
+                "quality": "low",
+            },
+            {
+                "method": "POST",
+                "parent_id": "root",
+                "edit_instruction": "Keep box",
+                "model": "gpt-image-2.6-sunburst",
+                "quality": "high",
+            },
+        ],
+        "inherited": ["gpt-image-2.6-sunburst", "high"],
+        "switchedDownload": "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7#root",
+        "sourceByDefault": True,
+        "comparesActualParent": True,
+        "backToSource": True,
+        "collapsed": True,
+        "copied": "Full prompt\nexact  spacing <b>badge</b>",
+        "historyShowsLatestRefresh": True,
+        "versions": ["v1", "v2", "v3"],
+        "origin": "基于 v1 微调",
+        "instruction": "Keep box",
+        "cardDownload": [
+            "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7#edit-2",
+            "product_white.png",
+        ],
+        "restoredFocus": True,
+    }
+
+
+@pytest.mark.browser
+@pytest.mark.node
+@pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
+def test_batch_refinements_run_in_background_with_retry_and_no_overflow(
+    tmp_path: Path, mobile: bool
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-refinement-background",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const pending = [];
+      window.__testFetchOverride = (url, options) => {
+        if (url === "/api/generate") return Response.json(product(options.body.get("file").name));
+        if (url === "/api/refine") return new Promise((resolve) => {
+          pending.push({ request: JSON.parse(options.body), resolve });
+        });
+        return null;
+      };
+      await addBatch("mug.gif", "box.gif");
+      const cards = () => [...document.querySelectorAll("#cardGrid .item-card")];
+      const form = byId("compareRefinementForm");
+      const instruction = byId("refinementInstruction");
+      const model = byId("refinementModel");
+      const quality = byId("refinementQuality");
+      const submit = byId("submitRefinement");
+      const modal = byId("compareModal");
+      const focusEntry = (index) => {
+        const trigger = cards()[index].querySelector(".img-pane-trigger");
+        trigger.focus();
+        trigger.click();
+      };
+      const escapeModal = () =>
+        window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      focusEntry(0);
+      instruction.focus();
+      const arrow = new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true, cancelable: true });
+      instruction.dispatchEvent(arrow);
+      const editingKeepsNativeArrows = !arrow.defaultPrevented &&
+        byId("modalTitle").textContent.startsWith("mug.gif");
+      instruction.value = "恢复标签";
+      model.value = "gpt-image-2.5-sunburst";
+      quality.value = "low";
+      form.requestSubmit();
+      await waitFor(() => pending.length === 1);
+      const visiblyBusy = submit.disabled && !byId("refinementStatus").hidden;
+      form.requestSubmit();
+      escapeModal();
+      const closesAndUnlocks = !modal.classList.contains("open") &&
+        !document.body.classList.contains("overlay-open");
+      focusEntry(0);
+      const stillBusy = submit.disabled;
+      escapeModal();
+      focusEntry(1);
+      instruction.value = "修复边缘";
+      form.requestSubmit();
+      await waitFor(() => pending.length === 2);
+      pending[0].resolve(Response.json({ detail: "暂时失败" }, { status: 429 }));
+      await waitFor(() => byId("toastText").textContent.includes("微调失败"));
+      const backgroundFailureKeepsOtherModal = byId("modalTitle").textContent.startsWith("box.gif")
+        && submit.disabled && instruction.value === "修复边缘";
+      escapeModal();
+      pending[1].resolve(Response.json(product("box-edit", "box.gif", "box.gif", "修复边缘")));
+      await waitFor(() => cards()[1].querySelector("a[download]").href.endsWith("#box-edit"));
+      const backgroundSuccessKeepsFocus = document.activeElement === cards()[1].querySelector(".img-pane-trigger");
+      focusEntry(0);
+      const retryPreserved = [
+        instruction.value, model.value, quality.value, submit.textContent,
+        byId("modalResultImg").src.split("#").at(-1),
+      ];
+      submit.click();
+      await waitFor(() => pending.length === 3);
+      pending[2].resolve(Response.json({
+        ...product("mug-edit", "mug.gif", "mug.gif", "恢复标签"),
+        prompt: "Long unbroken prompt ".repeat(12) + "包装".repeat(200),
+      }));
+      await waitFor(() => byId("modalResultImg").src.endsWith("#mug-edit"));
+      const body = modal.querySelector(".modal-body");
+      byId("modalPromptViewer").open = true;
+      const measured = [document.documentElement, body, form, byId("compareRevisionStrip"),
+        ...form.querySelectorAll(":scope > :not(.sr-only)")];
+      const overflows = measured
+        .filter((element) => element.clientWidth && element.scrollWidth > element.clientWidth + 1)
+        .map((element) => element.id || element.className || element.tagName);
+      const formControlsVisible = [instruction, model, quality, submit].every((element) => {
+        const rect = element.getBoundingClientRect();
+        const formRect = form.getBoundingClientRect();
+        return rect.width > 0 && rect.left >= formRect.left && rect.right <= formRect.right;
+      });
+      return {
+        visiblyBusy, closesAndUnlocks, stillBusy, backgroundFailureKeepsOtherModal, editingKeepsNativeArrows,
+        backgroundSuccessKeepsFocus, retryPreserved, overflows, formControlsVisible,
+        requests: pending.map(({ request }) => request),
+      };
+        """,
+        width=360 if mobile else 1280,
+        height=740 if mobile else 900,
+        mobile=mobile,
+    )
+    assert result["visiblyBusy"]
+    assert result["closesAndUnlocks"]
+    assert result["stillBusy"]
+    assert result["backgroundFailureKeepsOtherModal"]
+    assert result["editingKeepsNativeArrows"]
+    assert result["backgroundSuccessKeepsFocus"]
+    assert result["retryPreserved"] == [
+        "恢复标签",
+        "gpt-image-2.5-sunburst",
+        "low",
+        "重试微调",
+        "mug.gif",
+    ]
+    assert result["requests"] == [
+        {
+            "parent_id": "mug.gif",
+            "edit_instruction": "恢复标签",
+            "model": "gpt-image-2.5-sunburst",
+            "quality": "low",
+        },
+        {
+            "parent_id": "box.gif",
+            "edit_instruction": "修复边缘",
+            "model": "gpt-image-2.6-sunburst",
+            "quality": "high",
+        },
+        {
+            "parent_id": "mug.gif",
+            "edit_instruction": "恢复标签",
+            "model": "gpt-image-2.5-sunburst",
+            "quality": "low",
+        },
+    ]
+    assert result["overflows"] == []
+    assert result["formControlsVisible"]
+
+
 @pytest.mark.browser
 @pytest.mark.node
 def test_desktop_viewport_layout_breakpoints_and_server_pricing_labels(

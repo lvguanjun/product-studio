@@ -1657,6 +1657,69 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
   flex-wrap: wrap;
 }
 
+.compare-revision-row:not([hidden]),
+.compare-revision-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+
+.compare-revision-row,
+.compare-reference,
+.compare-refinement {
+  flex-shrink: 0;
+}
+
+.compare-revision-row,
+.compare-refinement p {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.compare-reference {
+  align-self: flex-start;
+  flex-wrap: wrap;
+}
+
+.compare-reference[hidden] {
+  display: none;
+}
+
+.compare-reference button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.compare-refinement:not([hidden]) {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+}
+
+.compare-refinement-options {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 7rem) auto;
+  gap: 6px;
+}
+
+.compare-refinement input,
+.compare-refinement select {
+  min-width: 0;
+}
+
+.compare-refinement p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.compare-refinement p.error-msg {
+  color: var(--danger);
+}
+
 .slider-stage {
   position: relative;
   flex-shrink: 0;
@@ -2280,6 +2343,15 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
 
   #compareModal .modal-inspect-row::-webkit-scrollbar {
     display: none;
+  }
+
+  .compare-refinement-options {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 5rem);
+  }
+
+  .compare-refinement-options button {
+    grid-column: 1 / -1;
+    justify-content: center;
   }
 
   #compareModal .modal-foot-row {

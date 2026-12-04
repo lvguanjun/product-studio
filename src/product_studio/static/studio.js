@@ -26,10 +26,12 @@ let customPresets = [];
 let activePresetId = "aliexpress_white";
 let isPromptEditorOpen = false;
 let historyItems = [];
+let historyLoadId = 0;
 let inspectBg = "white";
 let safeFrameOn = false;
 let activeCompareUid = null;
 let activeCompareMode = "batch";
+let activeCompareView = null;
 let activeDialogResolver = null;
 let activeDialogMode = "confirm";
 let pendingUndoAction = null;
@@ -105,6 +107,16 @@ async function fetchAndSaveZip(filenames) {
   showToast(`已打包下载 ${filenames.length} 张成品图`);
 }
 
+async function readImageResponse(response) {
+  const data = await response.json().catch(() => ({}));
+  return {
+    ok: response.ok,
+    status: response.status,
+    data,
+    retryAfterSeconds: response.headers?.get("Retry-After"),
+  };
+}
+
 const batchController = BatchController.createBatchController({
   adapters: {
     supportsFolderExport,
@@ -160,25 +172,17 @@ const batchController = BatchController.createBatchController({
       formData.append("size", "auto");
       formData.append("export_size", settings.exportSize);
       formData.append("export_format", settings.exportFormat);
-      const response = await fetch("/api/generate", {
+      return readImageResponse(await fetch("/api/generate", {
         method: "POST",
         body: formData,
-      });
-      let data = {};
-      try {
-        data = await response.json();
-      } catch {
-        data = {};
-      }
-      const retryAfterSeconds = response.headers
-        ? response.headers.get("Retry-After")
-        : null;
-      return {
-        ok: response.ok,
-        status: response.status,
-        data,
-        retryAfterSeconds,
-      };
+      }));
+    },
+    async refineImage(payload) {
+      return readImageResponse(await fetch("/api/refine", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      }));
     },
     pickDirectory: () =>
       window.showDirectoryPicker({
@@ -723,8 +727,7 @@ function syncPromptEditorState() {
   document.getElementById("resetPromptBtn").disabled = !disclosureState.isModified || !activePreset;
 }
 
-function renderModelCatalog(models, selectedModelId) {
-  const modelSelect = document.getElementById("modelSelect");
+function renderModelOptions(modelSelect, models, selectedModelId) {
   modelSelect.innerHTML = "";
   for (const modelInfo of models || []) {
     const option = document.createElement("option");
@@ -834,7 +837,7 @@ async function initApp() {
   const result = await batchController.loadConfig();
   const snap = batchController.getSnapshot();
   if (result.ok) {
-    renderModelCatalog(snap.modelCatalog, snap.settings.model);
+    renderModelOptions(document.getElementById("modelSelect"), snap.modelCatalog, snap.settings.model);
     renderAdvancedSettings(snap);
     setGatewayError(snap.apiConfigured ? "" : "未检测到 API_KEY");
     if (snap.balance) {
@@ -898,7 +901,7 @@ function buildCardInnerHtml(item, generationDisabled) {
   let resultHtml = "";
   if (item.status === "done" && item.result) {
     resultHtml = `
-      <button type="button" class="img-pane-trigger" aria-label="打开 ${escapeHtml(
+      <button type="button" class="img-pane-trigger" data-compare-entry="image" aria-label="打开 ${escapeHtml(
         item.name
       )} 原图与白底成品对比" onclick="openCompareModal('${item.uid}')">
         <img src="${item.result.url}?t=${item.result.created_at}" alt="${escapeHtml(
@@ -944,10 +947,14 @@ function buildCardInnerHtml(item, generationDisabled) {
     <div class="item-footer">
       <div class="item-footer-group">
         ${
-          item.result
-            ? `<button class="btn btn-sm" type="button" onclick="openCompareModal('${item.uid}')">${
+          item.status === "done" && item.result
+            ? `<button class="btn btn-sm" type="button" data-compare-entry="compare" onclick="openCompareModal('${item.uid}')">${
                 hasSourcePreview ? "滑块对比" : "质检大图"
-              }</button>`
+              }</button>${
+                item.result.id
+                  ? `<button class="btn btn-sm" type="button" data-compare-entry="refine" onclick="openCompareModal('${item.uid}')">微调</button>`
+                  : ""
+              }`
             : ""
         }
         <button class="btn btn-sm" type="button" data-role="single-run" onclick="runSingleItem('${
@@ -983,7 +990,12 @@ function createCardElement(item, generationDisabled) {
 function patchCardElement(item, generationDisabled) {
   const card = document.querySelector(`.item-card[data-uid="${item.uid}"]`);
   if (card) {
+    const focused = document.activeElement;
+    const compareEntry = card.contains(focused) ? focused.dataset.compareEntry : null;
     card.innerHTML = buildCardInnerHtml(item, generationDisabled);
+    if (compareEntry) {
+      card.querySelector(`[data-compare-entry="${compareEntry}"]`)?.focus({ preventScroll: true });
+    }
   } else {
     document.getElementById("cardGrid").appendChild(createCardElement(item, generationDisabled));
   }
@@ -1146,18 +1158,32 @@ function handleControllerChange(snapshot, event) {
     if (item) {
       patchCardElement(item, snapshot.generationDisabled);
       if (
-        event.detail.reason === "preview_ready" &&
         activeCompareMode === "batch" &&
         activeCompareUid === item.uid &&
-        document.getElementById("compareModal").classList.contains("open") &&
-        item.result
+        item.status === "done"
       ) {
-        renderCompareSource(item.previewUrl);
+        if (event.detail.reason === "revision_selected") renderCompareModalForBatch(item);
+        if (event.detail.reason === "preview_ready") {
+          activeCompareView.sourceUrl = item.previewUrl;
+          renderCompareReference(activeCompareView.reference);
+        }
       }
+    }
+  } else if (
+    event.type === "refinement_started" || event.type === "refinement_finished"
+  ) {
+    const { rootId, revision, refineError } = event.detail;
+    if (activeCompareView?.rootId === rootId) renderRefinementStatus();
+    if (revision) {
+      showToast("微调完成，已生成新版本");
+      void loadHistory();
+    } else if (refineError) {
+      showToast(`微调失败：${refineError}`);
     }
   } else if (event.type === "balance") {
     renderBalance(snapshot.balance);
     updateAllCardButtons(snapshot);
+    if (activeCompareView?.onSelectRevision) updateRefinementSubmit();
   }
 
   renderAdvancedSettings(snapshot);
@@ -1346,22 +1372,115 @@ function renderCompareSource(sourceUrl) {
   updateSlider(sourceUrl ? 50 : 0);
 }
 
-function renderComparePrompt(prompt) {
+function renderComparePrompt({ prompt, edit_instruction } = {}) {
   const viewer = document.getElementById("modalPromptViewer");
   const hasPrompt = typeof prompt === "string" && prompt.length > 0;
   viewer.open = false;
-  viewer.hidden = !hasPrompt;
+  viewer.hidden = !hasPrompt && !edit_instruction;
+  document.getElementById("modalEditInstruction").hidden = !edit_instruction;
+  document.getElementById("modalEditInstructionText").textContent = edit_instruction || "";
   document.getElementById("modalPromptText").textContent = hasPrompt ? prompt : "";
+  document.getElementById("modalCopyPromptBtn").hidden = !hasPrompt;
 }
 
-function renderCompareModal({ name, index, count, productImage, productUrl, sourceUrl }) {
+function renderCompareReference(reference) {
+  const view = activeCompareView;
+  view.reference = reference;
+  document.getElementById("compareReference").hidden = !view.parent;
+  const sourceButton = document.getElementById("compareSourceReference");
+  sourceButton.disabled = !view.sourceUrl;
+  const parentButton = document.getElementById("compareParentReference");
+  for (const [button, selected] of [
+    [sourceButton, reference === "source"],
+    [parentButton, reference === "parent"],
+  ]) {
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  const comparesParent = reference === "parent";
+  document.getElementById("modalOrigImg").alt = comparesParent ? "上一版成品" : "原图";
+  renderCompareSource(comparesParent ? view.parent?.url : view.sourceUrl);
+}
+
+function updateRefinementSubmit() {
+  const { refining } = batchController.getRefinementState(activeCompareView.rootId);
+  document.getElementById("submitRefinement").disabled =
+    refining || batchController.isGenerationDisabled();
+}
+
+function renderRefinementStatus() {
+  const { refining, refineDraft, refineError } =
+    batchController.getRefinementState(activeCompareView.rootId);
+  const instruction = document.getElementById("refinementInstruction");
+  if (instruction.value !== refineDraft) instruction.value = refineDraft;
+  instruction.readOnly = refining;
+  document.getElementById("refinementModel").disabled = refining;
+  document.getElementById("refinementQuality").disabled = refining;
+  updateRefinementSubmit();
+  document.getElementById("submitRefinement").textContent = refineError ? "重试微调" : "开始微调";
+  const status = document.getElementById("refinementStatus");
+  status.textContent = refining ? "正在后台微调…" : refineError;
+  status.hidden = !status.textContent;
+  status.classList.toggle("error-msg", Boolean(refineError));
+}
+
+function renderCompareRefinement() {
+  const { productImage, revisions, onSelectRevision, parent, rootId } = activeCompareView;
+  const row = document.getElementById("compareRevisions");
+  const strip = document.getElementById("compareRevisionStrip");
+  row.hidden = !revisions.length;
+  strip.replaceChildren(...revisions.map((revision, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "seg-btn";
+    button.textContent = `v${index + 1}`;
+    const selected = revision.id === productImage.id;
+    button.setAttribute("aria-pressed", String(selected));
+    button.classList.toggle("active", selected);
+    button.disabled = !onSelectRevision;
+    button.addEventListener("click", () => {
+      onSelectRevision(revision.id);
+      strip.children[index]?.focus({ preventScroll: true });
+    });
+    return button;
+  }));
+  document.getElementById("compareRevisionOrigin").textContent =
+    parent ? `基于 v${revisions.indexOf(parent) + 1} 微调` : "";
+  const form = document.getElementById("compareRefinementForm");
+  form.hidden = !onSelectRevision;
+  if (form.hidden) return;
+  const model = document.getElementById("refinementModel");
+  const models = batchController.getSnapshot().modelCatalog;
+  const { refineOptions } = batchController.getRefinementState(rootId);
+  const retained = refineOptions?.parentId === productImage.id ? refineOptions : null;
+  const selectedModel = retained?.model ?? productImage.model ?? "";
+  renderModelOptions(model, models, selectedModel);
+  if (selectedModel && !models.some((entry) => entry.id === selectedModel)) {
+    model.append(new Option(selectedModel, selectedModel));
+  }
+  model.prepend(new Option("沿用模型", ""));
+  model.value = selectedModel;
+  document.getElementById("refinementQuality").value = retained?.quality ?? productImage.quality ?? "";
+  document.getElementById("refinementSourceNotice").hidden = Boolean(productImage.source_url);
+  renderRefinementStatus();
+}
+
+function renderCompareModal({
+  name, index, count, productImage, sourceUrl, revisions = [], onSelectRevision,
+}) {
+  const parent = revisions.find((entry) => entry.id === productImage.parent_id);
+  activeCompareView = {
+    productImage, sourceUrl, revisions, onSelectRevision, parent,
+    rootId: BatchController.revisionRootId(productImage),
+  };
   document.getElementById("modalTitle").textContent = `${name}（${index + 1}/${count}）`;
-  document.getElementById("modalResultImg").src = productUrl;
+  document.getElementById("modalResultImg").src = productImage.url;
   document.getElementById("modalMetaText").textContent = BatchController.formatResultSummary(
     productImage
   );
-  renderCompareSource(sourceUrl);
-  renderComparePrompt(productImage.prompt);
+  renderCompareReference(!sourceUrl && parent ? "parent" : "source");
+  renderComparePrompt(productImage);
+  renderCompareRefinement();
 
   const dl = document.getElementById("modalDownloadLink");
   dl.href = productImage.url;
@@ -1384,8 +1503,11 @@ function renderCompareModalForBatch(item) {
     index: completed.findIndex((entry) => entry.uid === item.uid),
     count: completed.length,
     productImage: item.result,
-    productUrl: `${item.result.url}?t=${item.result.created_at}`,
-    sourceUrl: BatchController.hasReadySourcePreview(item) ? item.previewUrl : null,
+    sourceUrl: BatchController.hasReadySourcePreview(item) ? item.previewUrl : item.result.source_url,
+    revisions: item.result.id ? item.revisions : [],
+    onSelectRevision: item.result.id
+      ? (revisionId) => batchController.selectRevision(item.uid, revisionId)
+      : undefined,
   });
 }
 
@@ -1419,28 +1541,17 @@ async function copyComparePrompt() {
 }
 
 function handleCompareModalKeyDown(event) {
-  if (
-    event.key === "ArrowLeft" &&
-    document.activeElement !== document.getElementById("compareSlider")
-  ) {
-    event.preventDefault();
-    stepCompareModal(-1);
-    return true;
-  }
-  if (
-    event.key === "ArrowRight" &&
-    document.activeElement !== document.getElementById("compareSlider")
-  ) {
-    event.preventDefault();
-    stepCompareModal(1);
-    return true;
-  }
-  return false;
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) return true;
+  if (document.activeElement.matches("input, select, textarea")) return false;
+  if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return false;
+  event.preventDefault();
+  stepCompareModal(event.key === "ArrowLeft" ? -1 : 1);
+  return true;
 }
 
 function openCompareModal(uid) {
   const item = batchController.findItem(uid);
-  if (!item || !item.result) return;
+  if (item?.status !== "done" || !item.result) return;
   renderCompareModalForBatch(item);
   showCompareModal();
 }
@@ -1455,7 +1566,6 @@ function openHistoryPreviewModal(index) {
     index,
     count: historyItems.length,
     productImage: item,
-    productUrl: item.url,
     sourceUrl: item.source_url,
   });
   showCompareModal();
@@ -1463,6 +1573,8 @@ function openHistoryPreviewModal(index) {
 
 function showCompareModal() {
   const returnFocus = document.activeElement;
+  const compareEntry = returnFocus.dataset.compareEntry;
+  const returnCard = returnFocus.closest(".item-card");
   toggleBalancePopover(false);
   const modal = document.getElementById("compareModal");
   const isAlreadyOpen = modal.classList.contains("open");
@@ -1470,7 +1582,11 @@ function showCompareModal() {
   overlayStack.open({
     id: "compare-modal",
     container: modal,
-    ...(isAlreadyOpen ? {} : { returnFocus }),
+    ...(isAlreadyOpen ? {} : {
+      returnFocus: () => returnFocus.isConnected || !compareEntry
+        ? returnFocus
+        : returnCard?.querySelector(`[data-compare-entry="${compareEntry}"]`),
+    }),
     initialFocus: () => document.getElementById("closeModalBtn"),
     onDismiss: () => closeModal(),
     onKeyDown: handleCompareModalKeyDown,
@@ -1502,6 +1618,7 @@ function closeModal() {
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
   activeCompareUid = null;
+  activeCompareView = null;
   renderComparePrompt();
   overlayStack.close("compare-modal");
 }
@@ -1522,6 +1639,7 @@ function switchTab(tab) {
 }
 
 async function loadHistory() {
+  const loadId = ++historyLoadId;
   const grid = document.getElementById("historyGrid");
   const countPill = document.getElementById("historyCountPill");
   grid.innerHTML = `<div class="panel empty-history">加载历史记录中...</div>`;
@@ -1529,6 +1647,7 @@ async function loadHistory() {
     const response = await fetch("/api/history?limit=40");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
+    if (loadId !== historyLoadId) return;
     historyItems = data.items || [];
     countPill.textContent = `当前展示 ${historyItems.length} 条（最多 40 条）`;
     if (!historyItems.length) {
@@ -1572,6 +1691,7 @@ async function loadHistory() {
       grid.appendChild(card);
     });
   } catch {
+    if (loadId !== historyLoadId) return;
     grid.innerHTML = `
       <div class="panel empty-history">
         <span>加载历史记录失败，请检查服务连接后重试。</span>
@@ -1607,6 +1727,26 @@ function bindStudioEvents() {
   const compareSourceImage = document.getElementById("modalOrigImg");
   compareSourceImage.addEventListener("error", () => {
     if (compareSourceImage.src !== BLANK_IMG) renderCompareSource(null);
+  });
+  document.getElementById("compareSourceReference").addEventListener("click", () => {
+    renderCompareReference("source");
+  });
+  document.getElementById("compareParentReference").addEventListener("click", () => {
+    renderCompareReference("parent");
+  });
+  document.getElementById("compareRefinementForm").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const instruction = document.getElementById("refinementInstruction");
+    if (!instruction.value.trim()) {
+      instruction.value = "";
+      instruction.reportValidity();
+      return;
+    }
+    void batchController.runRefinement(activeCompareView.productImage, {
+      edit_instruction: instruction.value,
+      model: document.getElementById("refinementModel").value,
+      quality: document.getElementById("refinementQuality").value,
+    });
   });
   let isDraggingSlider = false;
 
