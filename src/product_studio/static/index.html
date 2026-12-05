@@ -289,70 +289,85 @@
         </div>
       </div>
       <div class="modal-body">
-        <div class="compare-revision-row" id="compareRevisions" hidden>
-          <div class="compare-revision-strip" id="compareRevisionStrip" role="group" aria-label="成品版本"></div>
-          <span id="compareRevisionOrigin"></span>
-        </div>
-        <div class="segmented compare-reference" id="compareReference" role="group" aria-label="对照基准" hidden>
-          <button class="seg-btn" id="compareSourceReference" type="button" aria-pressed="true">对照原图</button>
-          <button class="seg-btn" id="compareParentReference" type="button" aria-pressed="false">对照上一版</button>
-        </div>
-        <div class="modal-inspect-row">
-          <div class="inspect-group">
-            <span class="inspect-label">检视底板</span>
+        <div class="compare-inspection">
+          <div class="modal-inspect-row">
             <div class="segmented" role="group" aria-label="弹窗内切换检视底板">
-              <button type="button" class="seg-btn active" data-bg="white" onclick="setInspectBg('white')"><span class="swatch swatch-white" aria-hidden="true"></span>纯白</button>
-              <button type="button" class="seg-btn" data-bg="checker" onclick="setInspectBg('checker')"><span class="swatch swatch-checker" aria-hidden="true"></span>棋盘格</button>
-              <button type="button" class="seg-btn" data-bg="dark" onclick="setInspectBg('dark')"><span class="swatch swatch-dark" aria-hidden="true"></span>暗房深灰</button>
+              <button type="button" class="seg-btn active" data-bg="white" onclick="setInspectBg('white')"><span class="swatch swatch-white" aria-hidden="true"></span>白底</button>
+              <button type="button" class="seg-btn" data-bg="checker" onclick="setInspectBg('checker')"><span class="swatch swatch-checker" aria-hidden="true"></span>棋盘</button>
+              <button type="button" class="seg-btn" data-bg="dark" onclick="setInspectBg('dark')"><span class="swatch swatch-dark" aria-hidden="true"></span>深色</button>
+            </div>
+            <button type="button" class="safe-toggle" id="modalSafeFrameToggle" aria-pressed="false" onclick="toggleSafeFrame()">80% 主图安全框</button>
+            <div class="segmented compare-reference" id="compareReference" role="group" aria-label="对照基准" hidden>
+              <button class="seg-btn" id="compareSourceReference" type="button" aria-pressed="true">对照原图</button>
+              <button class="seg-btn" id="compareParentReference" type="button" aria-pressed="false">对照上一版</button>
             </div>
           </div>
-          <button type="button" class="safe-toggle" id="modalSafeFrameToggle" aria-pressed="false" onclick="toggleSafeFrame()">80% 主图安全框</button>
+          <div class="compare-stage-area">
+            <div class="slider-stage" id="sliderStage" data-inspect-bg="white" data-safe-frame="off">
+              <img id="modalOrigImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="原图" />
+              <div class="slider-after-wrap" id="sliderAfterWrap" style="clip-path: inset(0 0 0 50%);">
+                <img id="modalResultImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="白底成品" />
+              </div>
+              <div class="safe-frame-guide" aria-hidden="true"></div>
+              <div class="slider-divider" id="sliderDivider"></div>
+              <div class="slider-handle" id="sliderHandle" aria-hidden="true">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="8 6 3 12 8 18" />
+                  <polyline points="16 6 21 12 16 18" />
+                </svg>
+              </div>
+            </div>
+          </div>
+          <input type="range" min="0" max="100" value="50" class="slider-range" id="compareSlider" aria-label="对比分割线位置" oninput="updateSlider(this.value)" />
         </div>
-        <div class="slider-stage" id="sliderStage" data-inspect-bg="white" data-safe-frame="off">
-          <img id="modalOrigImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="原图" />
-          <div class="slider-after-wrap" id="sliderAfterWrap" style="clip-path: inset(0 0 0 50%);">
-            <img id="modalResultImg" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="白底成品" />
+        <div class="compare-sidebar">
+          <form class="compare-refinement" id="compareRefinementForm" hidden>
+            <h3>微调这张图</h3>
+            <label class="sr-only" for="refinementInstruction">微调指令</label>
+            <textarea id="refinementInstruction" rows="3" placeholder="微调指令，例如：恢复包装上的标签" maxlength="2000" required></textarea>
+            <div>
+              <div class="compare-refinement-actions">
+                <button class="btn btn-sm btn-primary" id="submitRefinement" type="submit">开始微调</button>
+                <button class="btn btn-sm" id="refinementParametersToggle" type="button" aria-expanded="false" aria-controls="refinementParameters">
+                  参数 <span id="refinementParametersModified" hidden>已修改</span>
+                </button>
+              </div>
+              <div class="compare-refinement-panel" id="refinementParameters" inert>
+                <div class="compare-refinement-options">
+                  <label for="refinementModel">微调模型
+                    <select id="refinementModel"></select>
+                  </label>
+                  <label for="refinementQuality">微调质量
+                    <select id="refinementQuality">
+                      <option value="">沿用质量</option>
+                      <option value="low">低</option>
+                      <option value="medium">中</option>
+                      <option value="high">高</option>
+                    </select>
+                  </label>
+                </div>
+              </div>
+            </div>
+            <p id="refinementSourceNotice" hidden>未保留原图，本次微调仅参考当前成品图。</p>
+            <p id="refinementStatus" role="status" aria-live="polite" hidden></p>
+          </form>
+          <div class="compare-revision-row" id="compareRevisions" hidden>
+            <div class="compare-revision-strip" id="compareRevisionStrip" role="group" aria-label="成品版本"></div>
+            <span id="compareRevisionOrigin"></span>
           </div>
-          <div class="safe-frame-guide" aria-hidden="true"></div>
-          <div class="slider-divider" id="sliderDivider"></div>
-          <div class="slider-handle" id="sliderHandle" aria-hidden="true">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <polyline points="8 6 3 12 8 18" />
-              <polyline points="16 6 21 12 16 18" />
-            </svg>
+          <div class="modal-meta-row">
+            <span id="modalMetaText" class="tabular"></span>
           </div>
+          <details class="modal-prompt-viewer" id="modalPromptViewer" hidden>
+            <summary>查看本次提示词</summary>
+            <div id="modalEditInstruction" hidden>
+              <strong>微调指令</strong>
+              <pre id="modalEditInstructionText"></pre>
+            </div>
+            <pre id="modalPromptText"></pre>
+            <button class="btn btn-sm" id="modalCopyPromptBtn" type="button" onclick="copyComparePrompt()">复制提示词</button>
+          </details>
         </div>
-        <input type="range" min="0" max="100" value="50" class="slider-range" id="compareSlider" aria-label="对比分割线位置" oninput="updateSlider(this.value)" />
-        <div class="modal-meta-row">
-          <span id="modalMetaText" class="tabular" style="font-size:12px; color:var(--text-3);"></span>
-        </div>
-        <form class="compare-refinement" id="compareRefinementForm" hidden>
-          <label class="sr-only" for="refinementInstruction">微调指令</label>
-          <input id="refinementInstruction" type="text" placeholder="微调指令，例如：恢复包装上的标签" maxlength="2000" required />
-          <div class="compare-refinement-options">
-            <label class="sr-only" for="refinementModel">微调模型</label>
-            <select id="refinementModel"></select>
-            <label class="sr-only" for="refinementQuality">微调质量</label>
-            <select id="refinementQuality">
-              <option value="">沿用质量</option>
-              <option value="low">低</option>
-              <option value="medium">中</option>
-              <option value="high">高</option>
-            </select>
-            <button class="btn btn-sm btn-primary" id="submitRefinement" type="submit">开始微调</button>
-          </div>
-          <p id="refinementSourceNotice" hidden>未保留原图，本次微调仅参考当前成品图。</p>
-          <p id="refinementStatus" role="status" aria-live="polite" hidden></p>
-        </form>
-        <details class="modal-prompt-viewer" id="modalPromptViewer" hidden>
-          <summary>查看本次提示词</summary>
-          <div id="modalEditInstruction" hidden>
-            <strong>微调指令</strong>
-            <pre id="modalEditInstructionText"></pre>
-          </div>
-          <pre id="modalPromptText"></pre>
-          <button class="btn btn-sm" id="modalCopyPromptBtn" type="button" onclick="copyComparePrompt()">复制提示词</button>
-        </details>
       </div>
       <div class="modal-foot-row">
         <div class="modal-nav-group" id="modalNavGroup">

@@ -901,7 +901,7 @@ function buildCardInnerHtml(item, generationDisabled) {
     resultHtml = `
       <button type="button" class="img-pane-trigger" data-compare-entry="image" aria-label="打开 ${escapeHtml(
         item.name
-      )} 原图与白底成品对比" onclick="openCompareModal('${item.uid}')">
+      )} 原图与白底成品对比" onclick="openCompareModal('${item.uid}', this)">
         <img src="${item.result.url}?t=${item.result.created_at}" alt="${escapeHtml(
       item.name
     )} 白底成品" />
@@ -946,11 +946,11 @@ function buildCardInnerHtml(item, generationDisabled) {
       <div class="item-footer-group">
         ${
           item.status === "done" && item.result
-            ? `<button class="btn btn-sm" type="button" data-compare-entry="compare" onclick="openCompareModal('${item.uid}')">${
+            ? `<button class="btn btn-sm" type="button" data-compare-entry="compare" onclick="openCompareModal('${item.uid}', this)">${
                 hasSourcePreview ? "滑块对比" : "质检大图"
               }</button>${
                 item.result.id
-                  ? `<button class="btn btn-sm" type="button" data-compare-entry="refine" onclick="openCompareModal('${item.uid}')">微调</button>`
+                  ? `<button class="btn btn-sm" type="button" data-compare-entry="refine" onclick="openCompareModal('${item.uid}', this)">微调</button>`
                   : ""
               }`
             : ""
@@ -1415,10 +1415,20 @@ function readRefinementValues() {
   };
 }
 
+function setRefinementParametersExpanded(expanded) {
+  document.getElementById("refinementParametersToggle").setAttribute("aria-expanded", String(expanded));
+  document.getElementById("refinementParameters").inert = !expanded;
+}
+
 function renderRefinementStatus() {
+  const { productImage } = activeCompareView;
+  const values = readRefinementValues();
   const { refining, refineError, retrying } = batchController.getRefinementForm(
-    activeCompareView.productImage, readRefinementValues()
+    productImage, values
   );
+  const modelOverride = values.model && values.model !== productImage.model;
+  const qualityOverride = values.quality && values.quality !== productImage.quality;
+  document.getElementById("refinementParametersModified").hidden = !(modelOverride || qualityOverride);
   document.getElementById("refinementInstruction").readOnly = refining;
   document.getElementById("refinementModel").disabled = refining;
   document.getElementById("refinementQuality").disabled = refining;
@@ -1486,6 +1496,7 @@ function renderCompareModal({
   name, index, count, productImage, sourceUrl, revisions = [], onSelectRevision,
   batchItemUid, historyRootId,
 }) {
+  setRefinementParametersExpanded(false);
   const parent = revisions.find((entry) => entry.id === productImage.parent_id);
   activeCompareView = {
     productImage, sourceUrl, revisions, onSelectRevision, parent, batchItemUid, historyRootId,
@@ -1576,20 +1587,20 @@ function handleCompareModalKeyDown(event) {
   return true;
 }
 
-function openCompareModal(uid) {
+function openCompareModal(uid, trigger) {
   const item = batchController.findItem(uid);
   if (item?.status !== "done" || !item.result) return;
   const parentId = batchController.getRetryParentId(item.revisions, item.activeRevisionId);
   renderCompareModalForBatch(item, parentId);
-  if (!document.getElementById("compareModal").classList.contains("open")) showCompareModal();
+  if (!document.getElementById("compareModal").classList.contains("open")) showCompareModal(trigger);
 }
 
-function openHistoryPreviewModal(index) {
+function openHistoryPreviewModal(index, trigger) {
   const item = historyItems[index];
   if (!item) return;
   const parentId = batchController.getRetryParentId(item.revisions ?? [item], item.id);
   renderCompareModalForHistory(item, parentId);
-  showCompareModal();
+  showCompareModal(trigger);
 }
 
 function renderCompareModalForHistory(item, revisionId) {
@@ -1618,8 +1629,8 @@ function findHistoryCompareEntry(rootId, compareEntry) {
   );
 }
 
-function showCompareModal() {
-  const returnFocus = document.activeElement;
+function showCompareModal(trigger) {
+  const returnFocus = trigger ?? document.activeElement;
   const compareEntry = returnFocus.dataset.compareEntry;
   const returnCard = returnFocus.closest(".item-card");
   toggleBalancePopover(false);
@@ -1639,7 +1650,9 @@ function showCompareModal() {
         return returnCard?.querySelector(`[data-compare-entry="${compareEntry}"]`);
       },
     }),
-    initialFocus: () => document.getElementById("closeModalBtn"),
+    initialFocus: () => document.getElementById(
+      compareEntry === "refine" ? "refinementInstruction" : "closeModalBtn"
+    ),
     onDismiss: () => closeModal(),
     onKeyDown: handleCompareModalKeyDown,
   });
@@ -1670,6 +1683,7 @@ function closeModal() {
   const modal = document.getElementById("compareModal");
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
+  setRefinementParametersExpanded(false);
   activeCompareView = null;
   renderComparePrompt();
   overlayStack.close("compare-modal");
@@ -1768,9 +1782,9 @@ function renderHistoryGrid() {
           <span class="badge badge-done">${escapeHtml(item.output_size)}</span>
         </div>
         <div class="img-pane result-pane">
-          <button type="button" class="img-pane-trigger" data-compare-entry="preview" aria-label="对比 / 微调 ${escapeHtml(
+          <button type="button" class="img-pane-trigger" data-compare-entry="image" aria-label="检视 ${escapeHtml(
             item.orig_name
-          )}" onclick="openHistoryPreviewModal(${index})">
+          )}" onclick="openHistoryPreviewModal(${index}, this)">
             <img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.orig_name)} 白底成品" />
             <span class="safe-frame-guide" aria-hidden="true"></span>
           </button>
@@ -1783,7 +1797,10 @@ function renderHistoryGrid() {
             item.created_at * 1000
           ).toLocaleString()}</span>
           <div class="item-footer-group">
-            <button class="btn btn-sm history-preview-btn" type="button" data-compare-entry="refine" onclick="openHistoryPreviewModal(${index})">对比 / 微调</button>
+            <button class="btn btn-sm history-preview-btn" type="button" data-compare-entry="compare" onclick="openHistoryPreviewModal(${index}, this)">${
+              item.source_url ? "对比" : "质检大图"
+            }</button>
+            <button class="btn btn-sm history-preview-btn" type="button" data-compare-entry="refine" onclick="openHistoryPreviewModal(${index}, this)">微调</button>
             <a class="btn btn-sm btn-primary" href="${escapeHtml(item.url)}" download="${escapeHtml(
         BatchController.deriveExportFilename(item)
       )}">下载</a>
@@ -1820,6 +1837,19 @@ function toggleExportMenu(forceState) {
 }
 
 function bindStudioEvents() {
+  const compareForm = document.getElementById("compareRefinementForm");
+  const compareBody = document.querySelector("#compareModal .modal-body");
+  const compareSidebar = compareBody.querySelector(".compare-sidebar");
+  const wideCompare = window.matchMedia("(min-width: 900px)");
+  function placeCompareRefinement() {
+    const focused = compareForm.contains(document.activeElement) ? document.activeElement : null;
+    if (wideCompare.matches) compareSidebar.prepend(compareForm);
+    else compareBody.after(compareForm);
+    focused?.focus({ preventScroll: true });
+  }
+  placeCompareRefinement();
+  wideCompare.addEventListener("change", placeCompareRefinement);
+
   const sliderStageEl = document.getElementById("sliderStage");
   const compareSourceImage = document.getElementById("modalOrigImg");
   compareSourceImage.addEventListener("error", () => {
@@ -1835,10 +1865,19 @@ function bindStudioEvents() {
     const filename = activeCompareView?.productImage.filename;
     if (filename) void downloadZipByNames([filename], event.currentTarget);
   });
-  document.getElementById("compareRefinementForm").addEventListener("input", renderRefinementStatus);
-  document.getElementById("compareRefinementForm").addEventListener("submit", (event) => {
+  const instruction = document.getElementById("refinementInstruction");
+  const submitRefinement = document.getElementById("submitRefinement");
+  document.getElementById("refinementParametersToggle").addEventListener("click", (event) => {
+    setRefinementParametersExpanded(event.currentTarget.getAttribute("aria-expanded") !== "true");
+  });
+  instruction.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
-    const instruction = document.getElementById("refinementInstruction");
+    if (!submitRefinement.disabled) compareForm.requestSubmit(submitRefinement);
+  });
+  compareForm.addEventListener("input", renderRefinementStatus);
+  compareForm.addEventListener("submit", (event) => {
+    event.preventDefault();
     if (!instruction.value.trim()) {
       instruction.value = "";
       instruction.reportValidity();

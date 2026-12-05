@@ -302,6 +302,316 @@ BATCH_REFINEMENT_PROBE = r"""
 
 @pytest.mark.browser
 @pytest.mark.node
+@pytest.mark.parametrize(
+    ("width", "height", "mobile"),
+    [
+        (1280, 768, False),
+        (1440, 900, False),
+        (899, 768, False),
+        (390, 844, True),
+        (375, 667, True),
+    ],
+)
+def test_compare_shows_inspection_and_refinement_above_the_fold(
+    tmp_path: Path, width: int, height: int, mobile: bool
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-compare-layout",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const root = product("mug");
+      const revision = product("mug-edit", root.id, root.id);
+      window.__testFetchOverride = (url) => url.startsWith("/api/history") ? Response.json({
+        items: [
+          { ...revision, orig_name: "mug.gif", revision_count: 2, revisions: [root, revision] },
+          { ...product("box"), orig_name: "box.gif" },
+        ],
+      }) : null;
+      byId("tabHistory").click();
+      await waitFor(() => document.querySelectorAll("#historyGrid .img-pane-trigger").length === 2);
+      document.querySelector("#historyGrid .img-pane-trigger").click();
+      const modal = byId("compareModal");
+      const box = modal.querySelector(".modal-box");
+      const body = modal.querySelector(".modal-body");
+      const footer = modal.querySelector(".modal-foot-row");
+      const form = byId("compareRefinementForm");
+      const stage = byId("sliderStage").getBoundingClientRect();
+      const formRect = form.getBoundingClientRect();
+      const inside = (element) => {
+        const { top, bottom, left, right, width, height } = element.getBoundingClientRect();
+        return width > 0 && height > 0 && top >= 0 && bottom <= innerHeight + 1 &&
+          left >= 0 && right <= innerWidth + 1;
+      };
+      const aboveFold = [byId("sliderStage"), byId("compareSlider"), form,
+        byId("refinementInstruction"), byId("submitRefinement"), byId("refinementParametersToggle"),
+        footer].every(inside);
+      const overflows = [box, ...box.querySelectorAll("div, form, details")]
+        .filter((element) => element.clientWidth && element.scrollWidth > element.clientWidth + 1)
+        .map((element) => element.id || element.className);
+      const wide = innerWidth >= 900;
+      return {
+        aboveFold, overflows,
+        stageSize: [stage.width, stage.height],
+        occupiedHeight: [box.querySelector(".modal-head"), box.querySelector(".modal-inspect-row"),
+          byId("compareSlider"), box.querySelector(".compare-sidebar"), form, footer]
+          .map((element) => Math.round(element.getBoundingClientRect().height)),
+        bodyFits: body.scrollHeight <= body.clientHeight + 1,
+        formPlaced: wide
+          ? formRect.left >= stage.right && formRect.top < stage.top &&
+            formRect.bottom <= byId("compareRevisions").getBoundingClientRect().top
+          : !body.contains(form) && Math.abs(formRect.bottom - footer.getBoundingClientRect().top) <= 1,
+        preferredWidth: !wide || box.clientWidth >= 1080 && box.clientWidth <= 1120,
+        fullHeight: innerWidth > 768 || box.clientHeight === innerHeight,
+        compactControls: inside(byId("compareRevisions")) && inside(byId("compareReference")),
+      };
+        """,
+        width=width,
+        height=height,
+        mobile=mobile,
+    )
+    stage_width, stage_height = result.pop("stageSize")
+    occupied_height = result.pop("occupiedHeight")
+    assert stage_width >= 200, occupied_height
+    assert abs(stage_width - stage_height) < 1
+    assert result == {
+        "aboveFold": True,
+        "overflows": [],
+        "bodyFits": True,
+        "formPlaced": True,
+        "preferredWidth": True,
+        "fullHeight": True,
+        "compactControls": True,
+    }
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_refinement_instruction_enter_shortcuts_respect_multiline_and_ime(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-refinement-keyboard",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const requests = [];
+      window.__testFetchOverride = (url, options) => {
+        if (url === "/api/generate") return Response.json(product(options.body.get("file").name));
+        if (url === "/api/refine") {
+          const request = JSON.parse(options.body);
+          requests.push(request);
+          return Response.json(product(`edit-${requests.length}`, "mug.gif", request.parent_id));
+        }
+        return null;
+      };
+      await addBatch("mug.gif", "box.gif");
+      document.querySelector("#cardGrid [data-compare-entry='refine']").click();
+      const instruction = byId("refinementInstruction");
+      const title = byId("modalTitle").textContent;
+      const press = (key, modifiers) => instruction.dispatchEvent(new KeyboardEvent("keydown",
+        { key, ...modifiers, bubbles: true, cancelable: true }));
+      const multiline = instruction.tagName === "TEXTAREA" && instruction.required &&
+        instruction.maxLength === 2000 && instruction.labels[0]?.textContent === "微调指令";
+      instruction.focus();
+      instruction.value = "Restore badge";
+      const allowsNewline = press("Enter", { shiftKey: true });
+      press("Enter", { isComposing: true });
+      press("Enter", { keyCode: 229 });
+      press("ArrowLeft");
+      press("ArrowRight");
+      const noPrematureSubmission = requests.length === 0;
+      const noImageNavigation = byId("modalTitle").textContent === title;
+      const sent = [];
+      for (const modifiers of [{}, { ctrlKey: true }, { metaKey: true }]) {
+        instruction.value = "Restore badge\nKeep box";
+        sent.push(!press("Enter", modifiers));
+        await waitFor(() => requests.length === sent.length && !instruction.readOnly);
+      }
+      return { multiline, allowsNewline, noPrematureSubmission, noImageNavigation, sent,
+        instructions: requests.map(({ edit_instruction }) => edit_instruction) };
+        """,
+        width=1280,
+        height=768,
+        mobile=False,
+    )
+    assert result == {
+        "multiline": True,
+        "allowsNewline": True,
+        "noPrematureSubmission": True,
+        "noImageNavigation": True,
+        "sent": [True, True, True],
+        "instructions": ["Restore badge\nKeep box"] * 3,
+    }
+
+
+@pytest.mark.browser
+@pytest.mark.node
+def test_refinement_parameters_disclose_overrides_and_reset_on_navigation(
+    tmp_path: Path,
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-refinement-parameters",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const root = product("mug");
+      const revision = { ...product("mug-edit", root.id, root.id), quality: "medium" };
+      window.__testFetchOverride = (url) => url.startsWith("/api/history") ? Response.json({
+        items: [
+          { ...revision, orig_name: "mug.gif", revision_count: 2, revisions: [root, revision] },
+          { ...product("box"), orig_name: "box.gif" },
+        ],
+      }) : null;
+      byId("tabHistory").click();
+      await waitFor(() => document.querySelectorAll("#historyGrid .img-pane-trigger").length === 2);
+      const preview = document.querySelector("#historyGrid .img-pane-trigger");
+      preview.click();
+      const toggle = byId("refinementParametersToggle");
+      if (!toggle) return { toggleAvailable: false };
+      const model = byId("refinementModel");
+      const quality = byId("refinementQuality");
+      const submit = byId("submitRefinement");
+      const panel = byId(toggle.getAttribute("aria-controls"));
+      const expanded = () => toggle.getAttribute("aria-expanded") === "true";
+      const modified = () => Array.from(toggle.children).some((element) =>
+        element.textContent === "已修改" && element.getBoundingClientRect().width > 0);
+      const setValue = (select, value) => {
+        select.value = value;
+        select.dispatchEvent(new Event("input", { bubbles: true }));
+      };
+      const initiallyCollapsed = !expanded() && getComputedStyle(quality).visibility === "hidden" &&
+        !modified() && model.value === revision.model && quality.value === revision.quality;
+      toggle.click();
+      const expandedInline = expanded() && panel.contains(model) && panel.contains(quality) &&
+        toggle.parentElement === submit.parentElement && getComputedStyle(quality).visibility === "visible";
+      setValue(quality, "low");
+      toggle.click();
+      const marksCollapsedOverride = !expanded() && modified();
+      toggle.click();
+      setValue(quality, revision.quality);
+      const inheritedUnmarked = !modified();
+      setValue(model, "gpt-image-2.5-sunburst");
+      const marksModelOverride = modified();
+      byId("compareRevisionStrip").querySelector("button").click();
+      const resetsOnRevision = !expanded() && !modified() && model.value === root.model &&
+        quality.value === root.quality;
+      toggle.click();
+      byId("modalNextBtn").click();
+      const collapsesOnNavigation = !expanded();
+      toggle.click();
+      byId("closeModalBtn").click();
+      const collapsesOnClose = !expanded();
+      preview.click();
+      return { aboveFold: toggle.getBoundingClientRect().bottom <= innerHeight,
+        initiallyCollapsed, expandedInline, marksCollapsedOverride, inheritedUnmarked,
+        marksModelOverride, resetsOnRevision, collapsesOnNavigation, collapsesOnClose };
+        """,
+        width=1280,
+        height=768,
+        mobile=False,
+    )
+    assert result == {
+        "aboveFold": True,
+        "initiallyCollapsed": True,
+        "expandedInline": True,
+        "marksCollapsedOverride": True,
+        "inheritedUnmarked": True,
+        "marksModelOverride": True,
+        "resetsOnRevision": True,
+        "collapsesOnNavigation": True,
+        "collapsesOnClose": True,
+    }
+
+
+@pytest.mark.browser
+@pytest.mark.node
+@pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
+def test_compare_entry_focus_follows_batch_and_history_intent(
+    tmp_path: Path, mobile: bool
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-compare-entry-focus",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const mug = { ...product("mug.gif"), orig_name: "mug.gif" };
+      const legacy = { ...product("legacy.gif"), orig_name: "legacy.gif", source_url: undefined };
+      window.__testFetchOverride = (url) => {
+        if (url === "/api/generate") return Response.json(mug);
+        if (url.startsWith("/api/history")) return Response.json({ items: [mug, legacy] });
+        return null;
+      };
+      const exerciseEntries = async (entries) => {
+        const results = [];
+        for (const entry of entries) {
+          document.activeElement.blur();
+          entry.click();
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          const initialFocus = document.activeElement.id;
+          byId("closeModalBtn").click();
+          results.push([entry.dataset.compareEntry, initialFocus, document.activeElement === entry]);
+        }
+        return results;
+      };
+      await addBatch("mug.gif");
+      const batch = await exerciseEntries(document.querySelectorAll("#cardGrid [data-compare-entry]"));
+      byId("tabHistory").click();
+      await waitFor(() => document.querySelectorAll("#historyGrid .history-card").length === 2);
+      const cards = [...document.querySelectorAll("#historyGrid .history-card")];
+      const visibleEntries = (card) => [...card.querySelectorAll("[data-compare-entry]")]
+        .filter((entry) => entry.getBoundingClientRect().width > 0);
+      const historyActions = cards.map((card) => visibleEntries(card)
+        .filter((entry) => !entry.matches(".img-pane-trigger"))
+        .map((entry) => entry.textContent.trim()));
+      const history = await exerciseEntries(cards.flatMap(visibleEntries));
+      const twoColumns = cards[0].offsetTop === cards[1].offsetTop &&
+        cards[0].offsetLeft < cards[1].offsetLeft;
+      return { batch, historyActions, history, twoColumns };
+        """,
+        width=390 if mobile else 1280,
+        height=844 if mobile else 768,
+        mobile=mobile,
+    )
+    inspect_image = ["image", "closeModalBtn", True]
+    inspect_button = ["compare", "closeModalBtn", True]
+    refine_button = ["refine", "refinementInstruction", True]
+    assert result["batch"] == [inspect_image, inspect_button, refine_button]
+    if mobile:
+        assert result["historyActions"] == [[], []]
+        assert result["history"] == [inspect_image, inspect_image]
+        assert result["twoColumns"]
+    else:
+        assert result["historyActions"] == [["对比", "微调"], ["质检大图", "微调"]]
+        assert result["history"] == [inspect_image, inspect_button, refine_button] * 2
+
+
+@pytest.mark.browser
+@pytest.mark.node
 def test_batch_compare_opens_refinement_and_switches_branched_revisions(
     tmp_path: Path,
 ) -> None:
@@ -719,7 +1029,9 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       const restoresRetry = () => activeVersion() === "v1" &&
         instruction.value === "Keep box" && model.value === "gpt-image-2.5-sunburst" &&
         quality.value === "low" && submit.textContent === "重试微调" &&
-        byId("refinementStatus").textContent.includes("Already refining");
+        byId("refinementStatus").textContent.includes("Already refining") &&
+        byId("refinementParametersToggle").getAttribute("aria-expanded") === "false" &&
+        !byId("refinementParametersModified").hidden;
       const preservesDraft = restoresRetry();
       strip.querySelectorAll("button")[1].click();
       const switchedUsesDefaults = activeVersion() === "v2" && instruction.value === "" &&
