@@ -1421,14 +1421,10 @@ function setRefinementParametersExpanded(expanded) {
 }
 
 function renderRefinementStatus() {
-  const { productImage } = activeCompareView;
-  const values = readRefinementValues();
-  const { refining, refineError, retrying } = batchController.getRefinementForm(
-    productImage, values
+  const { refining, refineError, retrying, parametersModified } = batchController.getRefinementForm(
+    activeCompareView.productImage, readRefinementValues()
   );
-  const modelOverride = values.model && values.model !== productImage.model;
-  const qualityOverride = values.quality && values.quality !== productImage.quality;
-  document.getElementById("refinementParametersModified").hidden = !(modelOverride || qualityOverride);
+  document.getElementById("refinementParametersModified").hidden = !parametersModified;
   document.getElementById("refinementInstruction").readOnly = refining;
   document.getElementById("refinementModel").disabled = refining;
   document.getElementById("refinementQuality").disabled = refining;

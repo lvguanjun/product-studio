@@ -192,6 +192,9 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
           reopened: controller.getRetryParentId(revisions, newest.id),
           failed: controller.getRefinementForm(root, options),
           edited: controller.getRefinementForm(root, { ...options, quality: "medium" }).retrying,
+          explicitlyInherited: controller.getRefinementForm(root, {
+            ...options, model: "", quality: "",
+          }).parametersModified,
           switched: controller.getRefinementForm(newest),
         };
         """
@@ -204,6 +207,7 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
             "refining": False,
             "refineError": "",
             "retrying": False,
+            "parametersModified": False,
         },
         "reopened": "mug",
         "failed": {
@@ -213,8 +217,10 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
             "refining": False,
             "refineError": "Already refining",
             "retrying": True,
+            "parametersModified": True,
         },
         "edited": False,
+        "explicitlyInherited": False,
         "switched": {
             "edit_instruction": "",
             "model": "gpt-image-2.6-sunburst",
@@ -222,6 +228,7 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
             "refining": False,
             "refineError": "",
             "retrying": False,
+            "parametersModified": False,
         },
     }
 

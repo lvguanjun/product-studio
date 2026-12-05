@@ -952,7 +952,11 @@
       const retrying = Boolean(refineError) && (!currentValues ||
         (currentValues.edit_instruction.trim() === values.edit_instruction.trim() &&
           currentValues.model === values.model && currentValues.quality === values.quality));
-      return { ...values, refining: state.refining, refineError, retrying };
+      const { model, quality } = currentValues ?? values;
+      const parametersModified = Boolean(
+        (model && model !== parent.model) || (quality && quality !== parent.quality)
+      );
+      return { ...values, refining: state.refining, refineError, retrying, parametersModified };
     }
 
     async function runRefinement(parent, {
