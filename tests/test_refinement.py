@@ -726,6 +726,18 @@ def test_refinement_shares_the_generation_rate_limit(
     )
 
 
+def test_generation_accepts_line_wrapped_upstream_base64(
+    make_client: ClientFactory,
+    api_env: dict[str, str],
+    fake_upstream_transport: FakeUpstreamTransport,
+) -> None:
+    wrapped_base64 = base64.encodebytes(_cropped_product_png()).decode("ascii")
+    fake_upstream_transport.set_response({"data": [{"b64_json": wrapped_base64}]})
+    client = make_client()
+    product_image = _generate(client, api_env, export_size="native")
+    assert client.get(product_image["url"], headers=api_env).status_code == 200
+
+
 @pytest.mark.parametrize("refine", [False, True], ids=["generate", "refine"])
 @pytest.mark.parametrize("stage", ["decode", "post-process", "persist"])
 def test_post_charge_failure_preserves_balance_and_existing_revisions(
@@ -742,8 +754,7 @@ def test_post_charge_failure_preserves_balance_and_existing_revisions(
     client = make_client()
     root = _generate(client, api_env, export_size="native") if refine else None
     if stage == "decode":
-        invalid_base64 = base64.b64encode(png).decode("ascii") + "!"
-        fake_upstream_transport.set_response({"data": [{"b64_json": invalid_base64}]})
+        fake_upstream_transport.set_response({"data": [{"b64_json": "aGk"}]})
     elif stage == "post-process":
         fake_upstream_transport.set_image_response(b"not an image")
     else:

@@ -32,6 +32,8 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from product_studio.balance import BalanceLedger
 from product_studio.catalog import (
@@ -70,7 +72,9 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
 HEALTHZ_PATH = "/healthz"
 MAX_SOURCE_IMAGE_BYTES = 50 * 1024 * 1024
+MULTIPART_OVERHEAD_BYTES = 256 * 1024
 SOURCE_IMAGE_READ_CHUNK_BYTES = 1024 * 1024
+SOURCE_IMAGE_LIMIT_DETAIL = "上传的图片不能超过 50 MB"
 
 
 router = APIRouter()
@@ -232,11 +236,53 @@ def get_balance(
     return JSONResponse(ledger.get_status(gateway_config.api_key))
 
 
-async def _read_source_upload(file: UploadFile) -> bytes:
+class _SourceImageBodyLimitMiddleware:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope["type"] != "http"
+            or scope["method"] != "POST"
+            or scope["path"].removeprefix(scope.get("root_path", ""))
+            not in {"/api/preview", "/api/generate"}
+        ):
+            await self.app(scope, receive, send)
+            return
+
+        body_limit = MAX_SOURCE_IMAGE_BYTES + MULTIPART_OVERHEAD_BYTES
+        try:
+            declared_bytes = int(Headers(scope=scope).get("content-length", ""))
+        except ValueError:
+            declared_bytes = 0
+        if declared_bytes > body_limit:
+            response = JSONResponse(
+                {"detail": SOURCE_IMAGE_LIMIT_DETAIL}, status_code=413
+            )
+            await response(scope, receive, send)
+            return
+
+        received_bytes = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received_bytes
+            message = await receive()
+            if message["type"] == "http.request":
+                received_bytes += len(message.get("body", b""))
+                if received_bytes > body_limit:
+                    raise HTTPException(
+                        status_code=413, detail=SOURCE_IMAGE_LIMIT_DETAIL
+                    )
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+
+async def _read_source_image(file: UploadFile) -> bytes:
     source = bytearray()
     while chunk := await file.read(SOURCE_IMAGE_READ_CHUNK_BYTES):
         if len(source) + len(chunk) > MAX_SOURCE_IMAGE_BYTES:
-            raise HTTPException(status_code=413, detail="上传的图片不能超过 50 MB")
+            raise HTTPException(status_code=413, detail=SOURCE_IMAGE_LIMIT_DETAIL)
         source.extend(chunk)
     return bytes(source)
 
@@ -245,11 +291,13 @@ async def _read_source_upload(file: UploadFile) -> bytes:
 async def preview_source_image(
     file: Annotated[UploadFile, File()],
 ) -> Response:
-    source_bytes = await _read_source_upload(file)
-    if not source_bytes:
+    source_image_bytes = await _read_source_image(file)
+    if not source_image_bytes:
         raise HTTPException(status_code=400, detail="上传的图片为空")
     try:
-        preview_bytes = await asyncio.to_thread(render_source_preview, source_bytes)
+        preview_bytes = await asyncio.to_thread(
+            render_source_preview, source_image_bytes
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"原图预览解析失败: {exc}") from exc
     return Response(
@@ -273,11 +321,11 @@ async def generate_image(
 ) -> JSONResponse:
     if size == "auto" and (await request.form()).get("size") == "":
         raise HTTPException(status_code=422, detail="生成尺寸不能为空")
-    raw_upload = await _read_source_upload(file)
+    source_image_bytes = await _read_source_image(file)
     try:
         outcome = await generator.generate(
             GenerationRequest(
-                source_bytes=raw_upload,
+                source_bytes=source_image_bytes,
                 source_filename=file.filename,
                 prompt=prompt,
                 model=model,
@@ -449,6 +497,7 @@ def create_app(
     app.state.upstream_gate = resolved_upstream_gate
     app.state.upstream_transport = resolved_upstream_transport
     app.state.refinement_guard = RefinementGuard()
+    app.add_middleware(_SourceImageBodyLimitMiddleware)
     app.middleware("http")(basic_auth_middleware)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(router)

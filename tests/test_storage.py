@@ -5,6 +5,7 @@ import zipfile
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from typing import assert_type
 
 import pytest
 
@@ -419,7 +420,11 @@ def test_list_records_in_period_filters_time_window_fingerprint_and_deduplicates
     )
     _write_meta(
         "06_legacy_no_fp.json",
-        {"created_at": start_ts + 30, "model": "gpt-image-2.5-sunburst"},
+        {
+            "created_at": start_ts + 30,
+            "model": "gpt-image-2.5-sunburst",
+            "usage": {"output_tokens": 500},
+        },
     )
     _write_meta("07_bad_ts.json", {"id": "bad_ts", "created_at": "not-a-number"})
     (outputs / "08_corrupt.json").write_text("{corrupt", encoding="utf-8")
@@ -433,6 +438,12 @@ def test_list_records_in_period_filters_time_window_fingerprint_and_deduplicates
         include_unfingerprinted=True,
     )
     assert [rec["id"] for rec in with_legacy] == ["match_fp", "06_legacy_no_fp"]
+    legacy_record = with_legacy[1]
+    assert assert_type(legacy_record["id"], str) == "06_legacy_no_fp"
+    assert assert_type(legacy_record["created_at"], float) == start_ts + 30
+    assert assert_type(legacy_record.get("usage"), object | None) == {
+        "output_tokens": 500
+    }
 
     without_legacy = store.list_records_in_period(
         start_ts=start_ts,

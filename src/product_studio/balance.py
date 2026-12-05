@@ -147,7 +147,28 @@ def resolve_billing_period(now: datetime, timezone_name: str) -> BillingPeriod:
 
 
 def _sum_entries_cost(entries: list[LedgerEntry]) -> float:
-    return round(sum(float(entry.get("cost_usd", 0.0)) for entry in entries), 6)
+    return round(sum(float(entry["cost_usd"]) for entry in entries), 6)
+
+
+def _is_valid_ledger_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    cost_usd = entry.get("cost_usd")
+    created_at = entry.get("created_at")
+    if (
+        not isinstance(entry.get("item_id"), str)
+        or not isinstance(entry.get("model"), str)
+        or entry.get("cost_source") not in ("usage", "fallback")
+        or isinstance(created_at, bool)
+        or not isinstance(created_at, int)
+        or isinstance(cost_usd, bool)
+        or not isinstance(cost_usd, (int, float))
+    ):
+        return False
+    try:
+        return cost_usd >= 0 and math.isfinite(cost_usd)
+    except OverflowError:
+        return False
 
 
 class BalanceLedger:
@@ -176,7 +197,7 @@ class BalanceLedger:
     def _load_or_init_bucket(self, key_fp: str, period: BillingPeriod) -> _LedgerBucket:
         bucket_path = self._bucket_path(key_fp, period.month)
         try:
-            loaded = json.loads(bucket_path.read_text(encoding="utf-8"))
+            loaded: object = json.loads(bucket_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
@@ -186,7 +207,10 @@ class BalanceLedger:
                 type(exc).__name__,
             )
         else:
-            if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
+            loaded_entries = loaded.get("entries") if isinstance(loaded, dict) else None
+            if isinstance(loaded_entries, list) and all(
+                _is_valid_ledger_entry(entry) for entry in loaded_entries
+            ):
                 return cast(_LedgerBucket, loaded)
             logger.warning(
                 "Rebuilding balance ledger with invalid entries in %s", bucket_path
@@ -214,7 +238,7 @@ class BalanceLedger:
             cost_usd, cost_source = catalog.resolve_record_cost(record)
             entries.append(
                 {
-                    "item_id": str(record["id"]),
+                    "item_id": record["id"],
                     "model": str(record.get("model") or ""),
                     "cost_usd": cost_usd,
                     "cost_source": cost_source,

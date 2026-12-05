@@ -184,16 +184,17 @@ def calculate_generation_cost(
 
 def resolve_record_cost(record: Mapping[str, object]) -> tuple[float, CostSource]:
     raw_cost = record.get("cost_usd")
-    if (
-        not isinstance(raw_cost, bool)
-        and isinstance(raw_cost, (int, float))
-        and math.isfinite(raw_cost)
-        and raw_cost >= 0
-    ):
-        source: CostSource = (
-            "fallback" if record.get("cost_source") == "fallback" else "usage"
-        )
-        return round(float(raw_cost), 6), source
+    if not isinstance(raw_cost, bool) and isinstance(raw_cost, (int, float)):
+        try:
+            cost_usd = float(raw_cost)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(cost_usd) and cost_usd >= 0:
+                source: CostSource = (
+                    "fallback" if record.get("cost_source") == "fallback" else "usage"
+                )
+                return round(cost_usd, 6), source
     usage = record.get("usage")
     return calculate_generation_cost(
         str(record.get("model") or ""), usage if isinstance(usage, Mapping) else None

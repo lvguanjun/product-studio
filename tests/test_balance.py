@@ -190,9 +190,26 @@ def test_non_finite_env_floats_fall_back_to_defaults(
     assert cfg.used_offset_usd == 0.0
 
 
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        pytest.param("json", id="bad-json"),
+        pytest.param(None, id="null-entry"),
+        pytest.param({"cost_usd": "invalid"}, id="non-numeric-cost"),
+        pytest.param({"cost_usd": True}, id="boolean-cost"),
+        pytest.param({"cost_usd": -0.01}, id="negative-cost"),
+        pytest.param({"cost_usd": float("inf")}, id="non-finite-cost"),
+        pytest.param({"cost_usd": 10**400}, id="overflowing-cost"),
+        pytest.param({"item_id": 42}, id="invalid-item-id"),
+        pytest.param({"model": None}, id="invalid-model"),
+        pytest.param({"cost_source": "unknown"}, id="invalid-cost-source"),
+        pytest.param({"created_at": False}, id="invalid-timestamp"),
+    ],
+)
 def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
+    corruption: dict[str, object] | str | None,
 ) -> None:
     nov_ts = int(datetime(2026, 11, 20, 10, 0, tzinfo=UTC).timestamp())
     (tmp_path / "legacy_item.json").write_text(
@@ -210,13 +227,28 @@ def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
     fp = compute_key_fingerprint(key)
     ledger_dir = tmp_path / ".balance"
     ledger_dir.mkdir(parents=True, exist_ok=True)
-    (ledger_dir / f"{fp}_2026-11.json").write_text("{corrupt json", encoding="utf-8")
+    bucket_path = ledger_dir / f"{fp}_2026-11.json"
+    if isinstance(corruption, str):
+        bucket_path.write_text("{corrupt json", encoding="utf-8")
+    else:
+        valid_entry = {
+            "item_id": "stale_item",
+            "model": "gpt-image-2.5-sunburst",
+            "cost_usd": 0.25,
+            "cost_source": "usage",
+            "created_at": nov_ts,
+        }
+        invalid_entry = None if corruption is None else {**valid_entry, **corruption}
+        bucket_path.write_text(
+            json.dumps({"entries": [valid_entry, invalid_entry]}), encoding="utf-8"
+        )
 
     now = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
     ledger = BalanceLedger(tmp_path, config_loader=BalanceConfig, now_fn=lambda: now)
     status = ledger.get_status(key)
     assert status["request_count"] == 1
     assert status["used_usd"] == pytest.approx(0.05, abs=1e-6)
+    assert ledger.get_status(key) == status
     assert "Rebuilding balance ledger" in caplog.text
     assert "2026-11" in caplog.text
     assert key not in caplog.text

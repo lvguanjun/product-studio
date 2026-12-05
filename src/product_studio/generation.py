@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -146,6 +147,10 @@ class UpstreamTimeoutError(Exception):
     """Raised when an upstream image-edit request times out."""
 
 
+class UpstreamTransportError(Exception):
+    """Raised when an upstream image-edit request fails at the transport seam."""
+
+
 class HttpxUpstreamImageTransport:
     def __init__(
         self,
@@ -155,27 +160,35 @@ class HttpxUpstreamImageTransport:
     ) -> None:
         self._timeout_seconds = timeout_seconds
         self._http_transport = http_transport
-        self._client: httpx.AsyncClient | None = None
-        self._bound_loop: asyncio.AbstractEventLoop | None = None
+        self._clients: dict[asyncio.AbstractEventLoop, httpx.AsyncClient] = {}
+        self._clients_lock = threading.Lock()
 
     @property
     def timeout_seconds(self) -> float:
         return self._timeout_seconds
 
     async def aclose(self) -> None:
-        client, self._client = self._client, None
-        bound_loop, self._bound_loop = self._bound_loop, None
-        if client is None or bound_loop is None:
-            return
-        if bound_loop is not asyncio.get_running_loop() and bound_loop.is_running():
-            await asyncio.wrap_future(
-                asyncio.run_coroutine_threadsafe(client.aclose(), bound_loop)
-            )
-            return
+        with self._clients_lock:
+            clients, self._clients = self._clients, {}
+        await asyncio.gather(
+            *(self._close_client(loop, client) for loop, client in clients.items())
+        )
+
+    @staticmethod
+    async def _close_client(
+        loop: asyncio.AbstractEventLoop, client: httpx.AsyncClient
+    ) -> None:
         try:
-            await client.aclose()
+            if loop is asyncio.get_running_loop() or loop.is_closed():
+                await client.aclose()
+            elif loop.is_running():
+                await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(client.aclose(), loop)
+                )
+            else:
+                await asyncio.to_thread(loop.run_until_complete, client.aclose())
         except RuntimeError as exc:
-            if not bound_loop.is_closed() or str(exc) != "Event loop is closed":
+            if not loop.is_closed() or str(exc) != "Event loop is closed":
                 raise
 
     async def edit_image(
@@ -184,17 +197,22 @@ class HttpxUpstreamImageTransport:
         images = request.images
         field_name = "image" if len(images) == 1 else "image[]"
         loop = asyncio.get_running_loop()
-        if self._bound_loop is not loop:
-            await self.aclose()
-        client = self._client
-        if client is None:
-            client = httpx.AsyncClient(
-                timeout=self._timeout_seconds,
-                transport=self._http_transport,
-            )
-            self._client = client
-            self._bound_loop = loop
         try:
+            with self._clients_lock:
+                closed_loops = [owner for owner in self._clients if owner.is_closed()]
+                retired_clients = [
+                    (owner, self._clients.pop(owner)) for owner in closed_loops
+                ]
+                client = self._clients.get(loop)
+                if client is None:
+                    client = httpx.AsyncClient(
+                        timeout=self._timeout_seconds,
+                        transport=self._http_transport,
+                    )
+                    self._clients[loop] = client
+            for owner, retired_client in retired_clients:
+                await self._close_client(owner, retired_client)
+
             response = await client.post(
                 request.endpoint_url,
                 headers=request.build_headers(),
@@ -204,20 +222,20 @@ class HttpxUpstreamImageTransport:
                     for image in images
                 ],
             )
+            try:
+                parsed_payload = response.json()
+            except ValueError:
+                parsed_payload = None
+            return UpstreamImageEditResponse(
+                status_code=response.status_code,
+                headers=dict(response.headers),
+                payload=parsed_payload,
+                text=response.text,
+            )
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(str(exc)) from exc
-
-        parsed_payload: Any = None
-        try:
-            parsed_payload = response.json()
-        except ValueError:
-            parsed_payload = None
-        return UpstreamImageEditResponse(
-            status_code=response.status_code,
-            headers=dict(response.headers),
-            payload=parsed_payload,
-            text=response.text,
-        )
+        except (httpx.HTTPError, httpx.InvalidURL, httpx.StreamError) as exc:
+            raise UpstreamTransportError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -705,7 +723,7 @@ class ProductImageGenerator:
 
         stage = "decode"
         try:
-            raw_generated = base64.b64decode(charged_outcome.b64_image, validate=True)
+            raw_generated = base64.b64decode(charged_outcome.b64_image)
             stage = "post-process"
             encoded = await asyncio.to_thread(
                 postprocess_product_image,

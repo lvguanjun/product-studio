@@ -38,6 +38,7 @@ from product_studio.generation import (
     UpstreamRateLimitedError,
     UpstreamRequestTimeoutError,
     UpstreamTimeoutError,
+    UpstreamTransportError,
 )
 from product_studio.image_codec import EncodedProductImage, PreprocessReport
 from product_studio.settings import ExportFormat, ExportSize
@@ -579,6 +580,52 @@ async def test_httpx_transport_reuses_client_until_closed(
     await transport.aclose()
 
 
+@pytest.mark.anyio
+async def test_httpx_transport_reuses_separate_clients_on_overlapping_loops(
+    http_clients: list[httpx.AsyncClient],
+    upstream_edit_request: UpstreamImageEditRequest,
+) -> None:
+    main_loop = asyncio.get_running_loop()
+    worker_ready: asyncio.Future[asyncio.AbstractEventLoop] = main_loop.create_future()
+    release_worker = threading.Event()
+    close_loops: list[asyncio.AbstractEventLoop] = []
+
+    class LoopTrackingMockTransport(httpx.MockTransport):
+        async def aclose(self) -> None:
+            close_loops.append(asyncio.get_running_loop())
+
+    transport = HttpxUpstreamImageTransport(
+        http_transport=LoopTrackingMockTransport(lambda _: httpx.Response(200))
+    )
+
+    async def edit_on_worker_loop() -> None:
+        assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+        assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+        main_loop.call_soon_threadsafe(
+            worker_ready.set_result, asyncio.get_running_loop()
+        )
+        await asyncio.to_thread(release_worker.wait)
+
+    assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+    worker = asyncio.create_task(
+        asyncio.to_thread(lambda: asyncio.run(edit_on_worker_loop()))
+    )
+    try:
+        worker_loop = await asyncio.wait_for(asyncio.shield(worker_ready), timeout=5)
+        assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+        assert len(http_clients) == 2
+        assert all(not client.is_closed for client in http_clients)
+
+        await transport.aclose()
+        assert all(client.is_closed for client in http_clients)
+        assert len(close_loops) == 2
+        assert set(close_loops) == {main_loop, worker_loop}
+    finally:
+        release_worker.set()
+        await worker
+        await transport.aclose()
+
+
 def test_httpx_transport_replaces_client_when_its_loop_has_closed(
     http_clients: list[httpx.AsyncClient],
     upstream_edit_request: UpstreamImageEditRequest,
@@ -639,6 +686,23 @@ async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> N
             )
         )
     await custom.aclose()
+
+
+@pytest.mark.anyio
+async def test_httpx_transport_wraps_connection_errors(
+    upstream_edit_request: UpstreamImageEditRequest,
+) -> None:
+    def connect_failure(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection failed", request=request)
+
+    transport = HttpxUpstreamImageTransport(
+        http_transport=httpx.MockTransport(connect_failure)
+    )
+    try:
+        with pytest.raises(UpstreamTransportError, match="connection failed"):
+            await transport.edit_image(upstream_edit_request)
+    finally:
+        await transport.aclose()
 
     captured: dict[str, Any] = {}
 

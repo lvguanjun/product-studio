@@ -76,8 +76,10 @@ def test_gpt_image_2_6_series_pricing() -> None:
 
 
 def test_missing_usage_or_unknown_model_falls_back_to_0_04() -> None:
-    cost_empty, src_empty = calculate_generation_cost("gpt-image-2.5-sunburst", {})
-    assert src_empty == "fallback"
+    cost_empty, cost_source_empty = calculate_generation_cost(
+        "gpt-image-2.5-sunburst", {}
+    )
+    assert cost_source_empty == "fallback"
     assert cost_empty == pytest.approx(0.04, abs=1e-6)
 
     for retired_or_unknown in (
@@ -86,11 +88,11 @@ def test_missing_usage_or_unknown_model_falls_back_to_0_04() -> None:
         "gpt-image-1.5",
         "gpt-image-1-mini",
     ):
-        cost_unknown, src_unknown = calculate_generation_cost(
+        cost_unknown, cost_source_unknown = calculate_generation_cost(
             retired_or_unknown,
             {"input_tokens": 1000, "output_tokens": 500},
         )
-        assert src_unknown == "fallback"
+        assert cost_source_unknown == "fallback"
         assert cost_unknown == pytest.approx(0.04, abs=1e-6)
 
 
@@ -107,8 +109,10 @@ def test_every_catalog_model_calculates_usage_based_cost() -> None:
         assert cost_usd > 0
 
 
-@pytest.mark.parametrize("stored_cost", [True, False])
-def test_record_cost_recomputes_boolean_costs(stored_cost: bool) -> None:
+@pytest.mark.parametrize(
+    "stored_cost", [True, False, 10**400], ids=["true", "false", "overflow"]
+)
+def test_record_cost_recomputes_invalid_costs(stored_cost: int) -> None:
     legacy_record = {"model": "gpt-image-2.5-sunburst", "cost_usd": stored_cost}
     assert resolve_record_cost(legacy_record) == (0.04, "fallback")
     assert resolve_record_cost({**legacy_record, "usage": {"output_tokens": 500}}) == (

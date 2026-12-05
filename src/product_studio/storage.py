@@ -143,6 +143,17 @@ class HistoryLineageItem(ProductImageMetadata):
     revisions: list[ProductImageMetadata]
 
 
+class PeriodRecord(TypedDict):
+    """A billing-period sidecar with a validated ID and timestamp and raw pricing data."""
+
+    id: str
+    created_at: float
+    model: NotRequired[object]
+    usage: NotRequired[object]
+    cost_usd: NotRequired[object]
+    cost_source: NotRequired[object]
+
+
 @dataclass(frozen=True)
 class ProductImageWrite:
     item_id: str
@@ -468,14 +479,14 @@ class ProductImageStore:
         end_ts: float,
         key_fingerprint: str,
         include_unfingerprinted: bool,
-    ) -> list[dict[str, Any]]:
-        matched: list[dict[str, Any]] = []
+    ) -> list[PeriodRecord]:
+        matched: list[PeriodRecord] = []
         seen_ids: set[str] = set()
         for meta_file, record in self._iter_sidecar_records():
             created_at = record.get("created_at")
             if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
                 continue
-            if not (start_ts <= float(created_at) < end_ts):
+            if not (start_ts <= created_at < end_ts):
                 continue
 
             record_fp = str(record.get("key_fingerprint") or "").strip()
@@ -489,5 +500,5 @@ class ProductImageStore:
             if item_id in seen_ids:
                 continue
             seen_ids.add(item_id)
-            matched.append({**record, "id": item_id})
+            matched.append(cast(PeriodRecord, {**record, "id": item_id}))
         return matched
