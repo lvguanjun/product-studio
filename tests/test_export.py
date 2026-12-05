@@ -96,6 +96,25 @@ def test_product_image_download_preserves_plain_names_and_handles_cjk(
     assert "0123456789ab" not in cjk_disposition
 
 
+@pytest.mark.parametrize(("count", "status"), [(0, 400), (200, 200), (201, 422)])
+def test_download_zip_enforces_filename_count(
+    tmp_path: Path,
+    make_client: ClientFactory,
+    auth_headers: dict[str, str],
+    count: int,
+    status: int,
+) -> None:
+    (tmp_path / "sample.png").write_bytes(b"sample")
+
+    response = make_client(None).post(
+        "/api/download-zip",
+        headers=auth_headers,
+        json={"filenames": ["sample.png"] * count},
+    )
+
+    assert response.status_code == status
+
+
 def test_download_zip_uses_clean_deduplicated_export_filenames(
     tmp_path: Path,
     make_client: ClientFactory,

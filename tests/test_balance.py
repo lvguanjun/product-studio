@@ -192,6 +192,7 @@ def test_non_finite_env_floats_fall_back_to_defaults(
 
 def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     nov_ts = int(datetime(2026, 11, 20, 10, 0, tzinfo=UTC).timestamp())
     (tmp_path / "legacy_item.json").write_text(
@@ -216,3 +217,7 @@ def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
     status = ledger.get_status(key)
     assert status["request_count"] == 1
     assert status["used_usd"] == pytest.approx(0.05, abs=1e-6)
+    assert "Rebuilding balance ledger" in caplog.text
+    assert "2026-11" in caplog.text
+    assert key not in caplog.text
+    assert "{corrupt json" not in caplog.text

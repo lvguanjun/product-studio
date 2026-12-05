@@ -241,6 +241,37 @@ def test_preview_endpoint_rejects_empty_and_corrupt_source_images(
     assert corrupt_resp.status_code == 400
 
 
+@pytest.mark.parametrize("endpoint", ["/api/preview", "/api/generate"])
+def test_source_image_upload_accepts_50_mb_and_rejects_one_more_byte(
+    tmp_path: Path,
+    api_env: dict[str, str],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
+    endpoint: str,
+) -> None:
+    client = make_client(None)
+    png = _encode_image(Image.new("RGB", (16, 16), "white"))
+    fake_upstream_transport.set_image_response(png)
+    source_path = tmp_path / "padded.png"
+    cap = 50 * 1024 * 1024
+    with source_path.open("w+b") as source:
+        source.write(png)
+        for length, expected_status in [(cap, 200), (cap + 1, 413)]:
+            source.truncate(length)
+            source.seek(0)
+            response = client.post(
+                endpoint,
+                headers=api_env,
+                files={"file": ("padded.png", source, "image/png")},
+                data={"prompt": "white background"},
+            )
+            assert response.status_code == expected_status
+            if expected_status == 413:
+                assert "50 MB" in response.json()["detail"]
+
+    assert fake_upstream_transport.call_count == int(endpoint == "/api/generate")
+
+
 def test_preview_endpoint_requires_basic_auth_when_access_key_is_set(
     monkeypatch: pytest.MonkeyPatch,
     make_client: ClientFactory,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import threading
@@ -21,6 +22,8 @@ DEFAULT_DISABLE_THRESHOLD_USD = 1.0
 DEFAULT_BILLING_TIMEZONE = "UTC"
 
 BalanceState = Literal["ok", "warn", "disabled", "unconfigured"]
+
+logger = logging.getLogger(__name__)
 
 
 class BalanceStatus(TypedDict):
@@ -172,13 +175,22 @@ class BalanceLedger:
 
     def _load_or_init_bucket(self, key_fp: str, period: BillingPeriod) -> _LedgerBucket:
         bucket_path = self._bucket_path(key_fp, period.month)
-        if bucket_path.exists():
-            try:
-                loaded = json.loads(bucket_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
-                    return cast(_LedgerBucket, loaded)
-            except (OSError, ValueError):
-                pass
+        try:
+            loaded = json.loads(bucket_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Rebuilding balance ledger after failing to read %s (%s)",
+                bucket_path,
+                type(exc).__name__,
+            )
+        else:
+            if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
+                return cast(_LedgerBucket, loaded)
+            logger.warning(
+                "Rebuilding balance ledger with invalid entries in %s", bucket_path
+            )
 
         other_month_ledgers = (
             [

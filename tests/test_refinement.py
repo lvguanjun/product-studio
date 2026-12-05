@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import threading
@@ -331,6 +332,59 @@ def test_refinement_falls_back_to_legacy_product_image_and_fidelity_rules(
     assert revision["output_size"] == output_size
     assert revision["export_format"] == format_settings
     assert revision["export_filename"] == root["export_filename"]
+
+
+@pytest.mark.parametrize("unreadable_image", ["raw", "source", "export"])
+def test_refinement_warns_when_an_input_image_is_unreadable(
+    make_client: ClientFactory,
+    api_env: dict[str, str],
+    fake_upstream_transport: FakeUpstreamTransport,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    unreadable_image: str,
+) -> None:
+    fake_upstream_transport.set_image_response(_cropped_product_png())
+    client = make_client()
+    root = _generate(client, api_env, export_size="native", export_format="jpg")
+    raw_path = tmp_path / ".raw" / f"{root['id']}.png"
+    exported_path = tmp_path / root["filename"]
+    if unreadable_image == "raw":
+        failed_path = raw_path
+    elif unreadable_image == "source":
+        failed_path = tmp_path / ".sources" / f"{root['source_id']}.jpg"
+    else:
+        raw_path.unlink()
+        failed_path = exported_path
+    read_bytes = Path.read_bytes
+
+    def unreadable(path: Path) -> bytes:
+        if path == failed_path:
+            raise PermissionError("unreadable file")
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unreadable)
+
+    response = client.post(
+        "/api/refine",
+        headers=api_env,
+        json={"parent_id": root["id"], "edit_instruction": "Remove the smudge."},
+    )
+
+    assert f"Unable to read Refinement image {failed_path}" in caplog.text
+    if unreadable_image == "export":
+        assert response.status_code == 404
+        assert fake_upstream_transport.call_count == 1
+    else:
+        assert response.status_code == 200
+        submitted = fake_upstream_transport.requests[-1]
+        if unreadable_image == "raw":
+            assert submitted.images[0].image_bytes == exported_path.read_bytes()
+            assert len(submitted.images) == 2
+        else:
+            assert [image.image_bytes for image in submitted.images] == [
+                raw_path.read_bytes()
+            ]
 
 
 def test_refinement_branches_and_submits_only_the_current_edit_instruction(
@@ -672,22 +726,63 @@ def test_refinement_shares_the_generation_rate_limit(
     )
 
 
-def test_raw_cache_write_failure_leaves_no_partial_product_image(
+@pytest.mark.parametrize("refine", [False, True], ids=["generate", "refine"])
+@pytest.mark.parametrize("stage", ["decode", "post-process", "persist"])
+def test_post_charge_failure_preserves_balance_and_existing_revisions(
     make_client: ClientFactory,
     api_env: dict[str, str],
     fake_upstream_transport: FakeUpstreamTransport,
     tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    refine: bool,
+    stage: str,
 ) -> None:
-    fake_upstream_transport.set_image_response(_cropped_product_png())
-    (tmp_path / ".raw").write_text("not a directory", encoding="utf-8")
-    client = TestClient(make_client().app, raise_server_exceptions=False)
+    png = _cropped_product_png()
+    fake_upstream_transport.set_image_response(png)
+    client = make_client()
+    root = _generate(client, api_env, export_size="native") if refine else None
+    if stage == "decode":
+        invalid_base64 = base64.b64encode(png).decode("ascii") + "!"
+        fake_upstream_transport.set_response({"data": [{"b64_json": invalid_base64}]})
+    elif stage == "post-process":
+        fake_upstream_transport.set_image_response(b"not an image")
+    else:
+        raw_dir = tmp_path / ".raw"
+        if root:
+            raw_dir.rename(tmp_path / ".raw-backup")
+        raw_dir.write_text("not a directory", encoding="utf-8")
+    before = {path.name for path in tmp_path.iterdir() if not path.name.startswith(".")}
 
-    response = client.post(
-        "/api/generate",
-        headers=api_env,
-        files={"file": ("Widget Box.png", _cropped_product_png(), "image/png")},
-        data={"prompt": "Preserve the studio lighting.", "export_size": "native"},
+    if root:
+        response = client.post(
+            "/api/refine",
+            headers=api_env,
+            json={"parent_id": root["id"], "edit_instruction": "Soften the shadow."},
+        )
+    else:
+        response = client.post(
+            "/api/generate",
+            headers=api_env,
+            files={"file": ("Widget Box.png", png, "image/png")},
+            data={"prompt": "Preserve the studio lighting.", "export_size": "native"},
+        )
+
+    assert response.status_code == 502
+    body = response.json()
+    assert body["detail"]
+    assert body["balance"] == client.get("/api/balance", headers=api_env).json()
+    assert body["balance"]["used_usd"] == pytest.approx(0.08 if root else 0.04)
+    items = client.get("/api/history", headers=api_env).json()["items"]
+    assert [(item["id"], item["revision_count"]) for item in items] == (
+        [(root["id"], 1)] if root else []
     )
-
-    assert response.status_code == 500
-    assert [path for path in tmp_path.iterdir() if not path.name.startswith(".")] == []
+    assert {
+        path.name for path in tmp_path.iterdir() if not path.name.startswith(".")
+    } == before
+    assert any(
+        record.name == "product_studio.generation"
+        and stage in record.getMessage()
+        and record.exc_info
+        and record.exc_info[2] is not None
+        for record in caplog.records
+    )

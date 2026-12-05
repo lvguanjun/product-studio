@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -174,7 +175,9 @@ def test_gate_enforces_sliding_window_ipm_and_allows_zero_to_disable() -> None:
     asyncio.run(scenario())
 
 
-def test_gate_retries_429_and_503_honoring_headers_and_capped_backoff() -> None:
+def test_gate_retries_429_and_503_honoring_headers_and_capped_backoff(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def scenario() -> None:
         clock = _FakeClock(initial=100.0)
         gate = UpstreamGate(
@@ -221,6 +224,20 @@ def test_gate_retries_429_and_503_honoring_headers_and_capped_backoff() -> None:
         assert clock.sleeps == [7.0, 65.0, 12.0]
 
     asyncio.run(scenario())
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "product_studio.upstream_gate"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(messages) == 3
+    for attempt, (message, status, delay) in enumerate(
+        zip(messages, (429, 503, 429), (7, 65, 12), strict=True), start=1
+    ):
+        assert f"status={status}" in message
+        assert f"attempt={attempt}" in message
+        assert f"delay={delay:.2f}s" in message
+        assert f"cooldown={delay:.2f}s" in message
 
 
 def test_gate_falls_back_to_jittered_exponential_backoff_and_stops_at_max_retries() -> (
@@ -553,7 +570,9 @@ def test_before_dispatch_runs_after_acquiring_slot_and_skips_upstream_on_abort()
     asyncio.run(scenario())
 
 
-def test_semaphore_wait_timeout_raises_queue_timeout() -> None:
+def test_semaphore_wait_timeout_raises_queue_timeout(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     async def scenario() -> None:
         gate = UpstreamGate(
             UpstreamGateConfig(
@@ -579,6 +598,7 @@ def test_semaphore_wait_timeout_raises_queue_timeout() -> None:
         assert (await holder).status_code == 200
 
     asyncio.run(scenario())
+    assert caplog.text.count("Upstream queue timeout") == 1
 
 
 def _make_png_bytes(color: tuple[int, int, int] = (255, 0, 0)) -> bytes:
@@ -744,6 +764,7 @@ def test_generate_endpoint_rechecks_balance_after_acquiring_gate_slot(
 def test_generate_endpoint_returns_429_with_retry_after_on_queue_timeout(
     tmp_path: Path,
     api_env: dict[str, str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     clock = _FakeClock(initial=100.0)
     gate = UpstreamGate(
@@ -775,6 +796,8 @@ def test_generate_endpoint_returns_429_with_retry_after_on_queue_timeout(
     assert second.json()["code"] == "UPSTREAM_QUEUE_TIMEOUT"
     assert int(second.headers["retry-after"]) == 60
     assert transport.call_count == 1
+    assert "Upstream queue timeout" in caplog.text
+    assert "retry_after=60s" in caplog.text
 
 
 def test_retry_after_hint_uses_remaining_cooldown_without_reapplying_elapsed_header() -> (

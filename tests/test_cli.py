@@ -62,3 +62,35 @@ def test_cli_main_accepts_explicit_flags_over_env_and_loads_local_env(
         "port": 8888,
         "reload": True,
     }
+
+
+@pytest.mark.parametrize("port", ["", "abc", "-1", "0", "65536", "1", "65535"])
+@pytest.mark.parametrize("use_flag", [False, True])
+def test_cli_rejects_invalid_ports_and_accepts_range_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    port: str,
+    use_flag: bool,
+) -> None:
+    from product_studio import cli
+
+    started_ports: list[int] = []
+
+    def fake_run(target: str, *, port: int, **kwargs: Any) -> None:
+        started_ports.append(port)
+
+    monkeypatch.setenv("PORT", "ignored" if use_flag else port)
+    monkeypatch.setattr(cli.uvicorn, "run", fake_run)
+    args = ["--port", port] if use_flag else []
+    if port in {"1", "65535"}:
+        cli.main(args)
+        assert started_ports == [int(port)]
+    else:
+        with pytest.raises(SystemExit) as error:
+            cli.main(args)
+        assert error.value.code == 2
+        stderr = capsys.readouterr().err
+        assert "usage:" in stderr
+        assert ("--port" if use_flag else "PORT") in stderr
+        assert "1..65535" in stderr
+        assert started_ports == []

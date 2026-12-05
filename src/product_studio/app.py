@@ -31,7 +31,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from product_studio.balance import BalanceLedger
 from product_studio.catalog import (
@@ -44,6 +44,7 @@ from product_studio.catalog import (
 from product_studio.generation import (
     GenerationError,
     GenerationRequest,
+    GenerationSize,
     HttpxUpstreamImageTransport,
     ProductImageGenerator,
     RefinementGuard,
@@ -68,6 +69,8 @@ from product_studio.upstream_gate import (
 PACKAGE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = PACKAGE_DIR / "static"
 HEALTHZ_PATH = "/healthz"
+MAX_SOURCE_IMAGE_BYTES = 50 * 1024 * 1024
+SOURCE_IMAGE_READ_CHUNK_BYTES = 1024 * 1024
 
 
 router = APIRouter()
@@ -229,11 +232,20 @@ def get_balance(
     return JSONResponse(ledger.get_status(gateway_config.api_key))
 
 
+async def _read_source_upload(file: UploadFile) -> bytes:
+    source = bytearray()
+    while chunk := await file.read(SOURCE_IMAGE_READ_CHUNK_BYTES):
+        if len(source) + len(chunk) > MAX_SOURCE_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="上传的图片不能超过 50 MB")
+        source.extend(chunk)
+    return bytes(source)
+
+
 @router.post("/api/preview")
 async def preview_source_image(
     file: Annotated[UploadFile, File()],
 ) -> Response:
-    source_bytes = await file.read()
+    source_bytes = await _read_source_upload(file)
     if not source_bytes:
         raise HTTPException(status_code=400, detail="上传的图片为空")
     try:
@@ -249,16 +261,19 @@ async def preview_source_image(
 
 @router.post("/api/generate")
 async def generate_image(
+    request: Request,
     file: Annotated[UploadFile, File()],
     prompt: Annotated[str, Form()],
     generator: Annotated[ProductImageGenerator, Depends(get_product_image_generator)],
     model: Annotated[ModelId, Form()] = DEFAULT_MODEL_ID,
     quality: Annotated[QualityLevel, Form()] = "medium",
-    size: Annotated[str, Form()] = "auto",
+    size: Annotated[GenerationSize, Form()] = "auto",
     export_size: Annotated[ExportSize, Form()] = "1000x1000",
     export_format: Annotated[ExportFormat, Form()] = "png",
 ) -> JSONResponse:
-    raw_upload = await file.read()
+    if size == "auto" and (await request.form()).get("size") == "":
+        raise HTTPException(status_code=422, detail="生成尺寸不能为空")
+    raw_upload = await _read_source_upload(file)
     try:
         outcome = await generator.generate(
             GenerationRequest(
@@ -345,7 +360,7 @@ def get_source_image(
 
 
 class ZipRequest(BaseModel):
-    filenames: list[str]
+    filenames: list[str] = Field(max_length=200)
 
 
 @router.post("/api/download-zip")

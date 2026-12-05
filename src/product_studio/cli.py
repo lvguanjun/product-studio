@@ -24,7 +24,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--port",
-        type=int,
         default=None,
         help=f"Bind port (default: PORT env var or {DEFAULT_PORT}).",
     )
@@ -38,11 +37,18 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> None:
     load_local_env()
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     host = args.host or os.getenv("HOST") or DEFAULT_HOST
-    port = (
-        args.port if args.port is not None else int(os.getenv("PORT") or DEFAULT_PORT)
-    )
+    port_option = "--port" if args.port is not None else "PORT"
+    raw_port = args.port if args.port is not None else os.getenv("PORT", DEFAULT_PORT)
+    port_error = f"{port_option} must be an integer in the range 1..65535."
+    try:
+        port = int(raw_port)
+    except ValueError:
+        parser.error(port_error)
+    if not 1 <= port <= 65535:
+        parser.error(port_error)
     uvicorn.run(
         "product_studio.app:create_app",
         factory=True,

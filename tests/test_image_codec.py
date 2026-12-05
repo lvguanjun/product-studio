@@ -178,7 +178,9 @@ def test_preprocess_decodes_heic_primary_frame_orientation_and_converts_icc_to_s
     _assert_swapped_srgb_blue_pixel(decoded, (30, 60))
 
 
-def test_preprocess_falls_back_cleanly_on_corrupt_icc_profile() -> None:
+def test_preprocess_falls_back_cleanly_on_corrupt_icc_profile(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     raw_bytes = _encode_image(
         Image.new("RGB", (64, 64), (210, 50, 30)),
         fmt="PNG",
@@ -191,6 +193,8 @@ def test_preprocess_falls_back_cleanly_on_corrupt_icc_profile() -> None:
     assert decoded.format == "JPEG"
     assert decoded.size == (64, 64)
     assert report.get("processed_size") == "64x64"
+    assert "ICC-to-sRGB conversion failed" in caplog.text
+    assert "not-a-valid-icc-profile" not in caplog.text
 
 
 def test_render_source_preview_transcodes_heic_with_1200px_cap_exif_and_srgb() -> None:

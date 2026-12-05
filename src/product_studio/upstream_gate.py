@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 import random
@@ -20,6 +21,8 @@ DEFAULT_UPSTREAM_MAX_BACKOFF_SECONDS = 30.0
 DEFAULT_UPSTREAM_QUEUE_TIMEOUT_SECONDS = 90.0
 BASE_BACKOFF_SECONDS = 2.0
 IPM_WINDOW_SECONDS = 60.0
+
+logger = logging.getLogger(__name__)
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|s|m|h)", re.IGNORECASE)
 _DURATION_UNIT_SECONDS = {
@@ -377,9 +380,15 @@ class UpstreamGate:
         remaining_wait_budget = self._config.queue_timeout_seconds
         attempt = 0
         while True:
-            remaining_wait_budget = await self._acquire_dispatch_slot(
-                semaphore, remaining_wait_budget
-            )
+            try:
+                remaining_wait_budget = await self._acquire_dispatch_slot(
+                    semaphore, remaining_wait_budget
+                )
+            except GateQueueTimeoutError as exc:
+                logger.warning(
+                    "Upstream queue timeout (retry_after=%ds)", exc.retry_after_seconds
+                )
+                raise
 
             should_retry = False
             try:
@@ -399,10 +408,18 @@ class UpstreamGate:
                         jitter_fn=self._jitter,
                         wall_clock=self._wall_clock,
                     )
-                    self._cooldown_until = max(
-                        self._cooldown_until, self._clock() + delay
-                    )
+                    now = self._clock()
+                    self._cooldown_until = max(self._cooldown_until, now + delay)
                     should_retry = attempt < self._config.max_retries
+                    logger.warning(
+                        "Upstream backoff (status=%d, attempt=%d, delay=%.2fs, "
+                        "cooldown=%.2fs, retrying=%s)",
+                        response.status_code,
+                        attempt + 1,
+                        delay,
+                        self._cooldown_until - now,
+                        should_retry,
+                    )
                 if not should_retry:
                     if on_final_response is not None:
                         on_final_response(response)

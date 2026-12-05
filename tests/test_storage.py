@@ -272,6 +272,36 @@ def test_list_history_sorts_newest_first_backfills_legacy_fields_and_skips_orpha
     assert [item["id"] for item in limited] == ["bbbbbbbbbbbb"]
 
 
+@pytest.mark.parametrize(
+    "contents", ["{broken", "[]", None], ids=["json", "shape", "io"]
+)
+def test_history_and_revision_lookup_warn_when_skipping_unreadable_sidecars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    contents: str | None,
+) -> None:
+    item_id = "aaaaaaaaaaaa"
+    sidecar = tmp_path / f"{item_id}.json"
+    sidecar.write_text(contents if contents is not None else "{}", encoding="utf-8")
+    if contents is None:
+        read_text = Path.read_text
+
+        def unreadable(path: Path, *args: str, **kwargs: str) -> str:
+            if path == sidecar:
+                raise PermissionError("unreadable file")
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", unreadable)
+    store = ProductImageStore(tmp_path)
+
+    assert store.list_history() == []
+    assert f"Skipping Product Image sidecar {sidecar}" in caplog.text
+    caplog.clear()
+    assert store.get_revision_record(item_id) is None
+    assert f"Skipping Product Image sidecar {sidecar}" in caplog.text
+
+
 @pytest.mark.parametrize("stored_cost", [True, False, "invalid", None])
 @pytest.mark.parametrize(
     ("usage", "expected_cost", "expected_source"),

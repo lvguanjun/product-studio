@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import logging
 import os
 import re
 import threading
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
 INTERNAL_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{12}_(.+)$", re.IGNORECASE)
 SOURCE_FILENAME_RE = re.compile(r"[0-9a-f]{64}\.jpg")
 REVISION_ID_RE = re.compile(r"[a-zA-Z0-9_-]+")
+
+logger = logging.getLogger(__name__)
 
 
 def atomic_write_bytes(path: Path, data: bytes, *, replace: bool = True) -> None:
@@ -304,9 +307,19 @@ class ProductImageStore:
             return None
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
             return None
-        return record if isinstance(record, dict) else None
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "Skipping Product Image sidecar %s (%s)", path, type(exc).__name__
+            )
+            return None
+        if not isinstance(record, dict):
+            logger.warning(
+                "Skipping Product Image sidecar %s: expected a JSON object", path
+            )
+            return None
+        return record
 
     def resolve_raw_image(self, item_id: str) -> Path | None:
         raw_dir = self._output_dir / ".raw"

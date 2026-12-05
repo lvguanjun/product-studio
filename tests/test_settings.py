@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from product_studio.app import create_app
@@ -130,7 +131,6 @@ def test_put_settings_rejects_invalid_or_partial_values_and_preserves_existing(
 
 
 def test_settings_store_fallback_is_immutable(tmp_path: Path) -> None:
-    import pytest
     from pydantic import ValidationError
 
     from product_studio.settings import SettingsStore
@@ -147,6 +147,7 @@ def test_corrupt_or_partial_persisted_settings_falls_back_to_factory_defaults(
     tmp_path: Path,
     api_env: dict[str, str],
     make_client: Callable[[BalanceConfig | None], TestClient],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     settings_dir = tmp_path / ".settings"
     settings_dir.mkdir()
@@ -157,7 +158,11 @@ def test_corrupt_or_partial_persisted_settings_falls_back_to_factory_defaults(
     resp = client.get("/api/config", headers=api_env)
     assert resp.status_code == 200
     assert resp.json()["global_defaults"] == resp.json()["factory_defaults"]
+    assert "Using factory Global Defaults" in caplog.text
+    assert "global_defaults.json" in caplog.text
+    assert "{broken json" not in caplog.text
 
+    caplog.clear()
     settings_file.write_text(
         '{"model": "gpt-image-1.5", "quality": "high", "concurrency": 3}',
         encoding="utf-8",
@@ -171,3 +176,5 @@ def test_corrupt_or_partial_persisted_settings_falls_back_to_factory_defaults(
         "export_size": "1000x1000",
         "export_format": "png",
     }
+    assert "Ignoring invalid Global Defaults field model" in caplog.text
+    assert "gpt-image-1.5" not in caplog.text

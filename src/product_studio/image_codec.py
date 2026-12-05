@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TypedDict
@@ -22,6 +23,8 @@ SQUARE_EXPORT_EDGES: dict[str, int] = {
     "1000x1000": 1000,
     "800x800": 800,
 }
+
+logger = logging.getLogger(__name__)
 
 _NEAR_WHITE_BRIGHT_LUT = [
     255 if value >= NEAR_WHITE_MIN_CHANNEL else 0 for value in range(256)
@@ -73,8 +76,11 @@ def _convert_icc_to_srgb(
             outputMode=output_mode,
         )
     except (ImageCms.PyCMSError, OSError, ValueError):
+        converted = None
+    if converted is None:
+        logger.warning("ICC-to-sRGB conversion failed, using the unconverted image")
         return image
-    return converted if converted is not None else image
+    return converted
 
 
 def _flatten_to_white_rgb(

@@ -731,10 +731,32 @@ async def test_httpx_transport_sends_ordered_image_parts(
     await transport.aclose()
 
 
+@pytest.mark.parametrize("size", ["auto", "1024x1024", "1024x1536", "1536x1024"])
+def test_generate_endpoint_dispatches_supported_sizes(
+    size: str,
+    api_env: dict[str, str],
+    make_client: ClientFactory,
+    fake_upstream_transport: FakeUpstreamTransport,
+) -> None:
+    fake_upstream_transport.set_image_response(_encode_png())
+
+    response = make_client(None).post(
+        "/api/generate",
+        headers=api_env,
+        files={"file": ("shoe.png", _encode_png(), "image/png")},
+        data={"prompt": "white background", "size": size, "export_size": "native"},
+    )
+
+    assert response.status_code == 200
+    assert fake_upstream_transport.requests[0].size == size
+
+
 @pytest.mark.parametrize(
     ("field_name", "invalid_value"),
     [
         ("quality", "ultra"),
+        ("size", "512x512"),
+        ("size", ""),
         ("export_size", "500x500"),
         ("export_format", "bmp"),
     ],

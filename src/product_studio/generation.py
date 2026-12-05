@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import os
 import time
 import uuid
@@ -10,7 +11,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 
@@ -50,6 +51,10 @@ DEFAULT_GATEWAY_URL = "https://api.openai.com/v1"
 UPSTREAM_TIMEOUT_SECONDS = 180.0
 MAX_EDIT_INSTRUCTION_LENGTH = 2000
 EXPORT_MIME_TYPES = {"png": "image/png", "jpg": "image/jpeg", "webp": "image/webp"}
+
+GenerationSize = Literal["auto", "1024x1024", "1024x1536", "1536x1024"]
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -222,7 +227,7 @@ class GenerationRequest:
     prompt: str
     model: ModelId
     quality: QualityLevel = "medium"
-    size: str = "auto"
+    size: GenerationSize = "auto"
     export_size: ExportSize = "1000x1000"
     export_format: ExportFormat = "png"
 
@@ -333,8 +338,14 @@ class UpstreamRequestTimeoutError(GenerationError):
 
 
 class UpstreamGatewayError(GenerationError):
-    def __init__(self, detail: str, *, status_code: int = 502) -> None:
-        super().__init__(status_code=status_code, detail=detail)
+    def __init__(
+        self,
+        detail: str,
+        *,
+        status_code: int = 502,
+        balance: BalanceStatus | None = None,
+    ) -> None:
+        super().__init__(status_code=status_code, detail=detail, balance=balance)
 
 
 class RefinementGuard:
@@ -409,7 +420,10 @@ def _read_edit_image(path: Path | None, mime_type: str) -> UpstreamEditImage | N
     if path is not None:
         try:
             return UpstreamEditImage(path.read_bytes(), path.name, mime_type)
-        except OSError:
+        except OSError as exc:
+            logger.warning(
+                "Unable to read Refinement image %s (%s)", path, type(exc).__name__
+            )
             return None
     return None
 
@@ -689,43 +703,50 @@ class ProductImageGenerator:
         if charged_outcome is None:
             raise UpstreamGatewayError("API 未返回图片数据", status_code=502)
 
-        raw_generated = base64.b64decode(charged_outcome.b64_image)
-        encoded = await asyncio.to_thread(
-            postprocess_product_image,
-            raw_generated,
-            export_size=export_size,
-            export_format=export_format,
-        )
-
-        elapsed = round(time.time() - started_at, 2)
-        key_fingerprint = compute_key_fingerprint(request.api_key)
-        meta = await asyncio.to_thread(
-            self._image_store.save_product_image,
-            ProductImageWrite(
-                item_id=item_id,
-                image_bytes=encoded.image_bytes,
-                raw_png=raw_generated,
-                ext=encoded.ext,
-                mime_type=encoded.mime_type,
-                output_size=encoded.output_size,
+        stage = "decode"
+        try:
+            raw_generated = base64.b64decode(charged_outcome.b64_image, validate=True)
+            stage = "post-process"
+            encoded = await asyncio.to_thread(
+                postprocess_product_image,
+                raw_generated,
                 export_size=export_size,
                 export_format=export_format,
-                source_filename=source_filename,
-                source_image_bytes=source_image_bytes,
-                prompt=request.prompt,
-                model=request.model,
-                quality=request.quality,
-                elapsed=elapsed,
-                usage=charged_outcome.usage,
-                cost_usd=charged_outcome.cost_usd,
-                cost_source=charged_outcome.cost_source,
-                key_fingerprint=key_fingerprint,
-                preprocess=preprocess,
-                created_at=charged_outcome.created_at,
-                source_id=source_id,
-                root_id=root_id,
-                parent_id=parent_id,
-                edit_instruction=edit_instruction,
-            ),
-        )
+            )
+            stage = "persist"
+            meta = await asyncio.to_thread(
+                self._image_store.save_product_image,
+                ProductImageWrite(
+                    item_id=item_id,
+                    image_bytes=encoded.image_bytes,
+                    raw_png=raw_generated,
+                    ext=encoded.ext,
+                    mime_type=encoded.mime_type,
+                    output_size=encoded.output_size,
+                    export_size=export_size,
+                    export_format=export_format,
+                    source_filename=source_filename,
+                    source_image_bytes=source_image_bytes,
+                    prompt=request.prompt,
+                    model=request.model,
+                    quality=request.quality,
+                    elapsed=round(time.time() - started_at, 2),
+                    usage=charged_outcome.usage,
+                    cost_usd=charged_outcome.cost_usd,
+                    cost_source=charged_outcome.cost_source,
+                    key_fingerprint=compute_key_fingerprint(request.api_key),
+                    preprocess=preprocess,
+                    created_at=charged_outcome.created_at,
+                    source_id=source_id,
+                    root_id=root_id,
+                    parent_id=parent_id,
+                    edit_instruction=edit_instruction,
+                ),
+            )
+        except Exception as exc:
+            logger.exception("Post-charge %s failed for Revision %s", stage, item_id)
+            raise UpstreamGatewayError(
+                "网关已计费，但生成图片处理或保存失败",
+                balance=charged_outcome.balance,
+            ) from exc
         return GenerationOutcome(metadata=meta, balance=charged_outcome.balance)
