@@ -136,7 +136,8 @@ async def test_generator_runs_full_product_image_pipeline_and_persists_output(
     assert payload["prompt"] == persisted["prompt"] == sent.prompt
     assert payload["source_id"] == persisted["source_id"]
     source_path = tmp_path / ".sources" / f"{persisted['source_id']}.jpg"
-    assert source_path.read_bytes() == sent.image_bytes
+    assert len(sent.images) == 1
+    assert source_path.read_bytes() == sent.images[0].image_bytes
 
 
 @pytest.mark.anyio
@@ -550,7 +551,7 @@ async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> N
                 size="auto",
                 quality="medium",
                 output_format="png",
-                image_bytes=_encode_png(),
+                images=(UpstreamEditImage(_encode_png(), "input.png", "image/png"),),
             )
         )
 
@@ -580,7 +581,7 @@ async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> N
             size="auto",
             quality="medium",
             output_format="png",
-            image_bytes=_encode_png(),
+            images=(UpstreamEditImage(_encode_png(), "input.png", "image/png"),),
         )
     )
     assert captured["url"] == "https://gateway.example/v1/images/edits"
@@ -626,6 +627,9 @@ async def test_httpx_transport_sends_ordered_image_parts(
         return httpx.Response(200, json={})
 
     transport = HttpxUpstreamImageTransport(http_transport=httpx.MockTransport(handler))
+    images = (UpstreamEditImage(b"parent", "parent.png", "image/png"),)
+    if with_source:
+        images += (UpstreamEditImage(b"source", "source.jpg", "image/jpeg"),)
     await transport.edit_image(
         UpstreamImageEditRequest(
             base_url="https://gateway.example/v1",
@@ -635,14 +639,7 @@ async def test_httpx_transport_sends_ordered_image_parts(
             size="auto",
             quality="medium",
             output_format="png",
-            image_bytes=b"parent",
-            image_filename="parent.png",
-            image_mime_type="image/png",
-            additional_images=(
-                UpstreamEditImage(b"source", "source.jpg", "image/jpeg"),
-            )
-            if with_source
-            else (),
+            images=images,
         )
     )
 

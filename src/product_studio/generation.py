@@ -78,20 +78,8 @@ class UpstreamImageEditRequest:
     size: str
     quality: QualityLevel
     output_format: str
-    image_bytes: bytes
-    image_filename: str = "input.jpg"
-    image_mime_type: str = "image/jpeg"
+    images: tuple[UpstreamEditImage, ...]
     cf_aig_token: str = ""
-    additional_images: tuple[UpstreamEditImage, ...] = ()
-
-    @property
-    def images(self) -> tuple[UpstreamEditImage, ...]:
-        return (
-            UpstreamEditImage(
-                self.image_bytes, self.image_filename, self.image_mime_type
-            ),
-            *self.additional_images,
-        )
 
     @property
     def endpoint_url(self) -> str:
@@ -386,12 +374,16 @@ class ProductImageGenerator:
         upstream_gate: UpstreamGate,
         upstream_transport: UpstreamImageTransport,
         config_loader: Callable[[], GatewayConfig] = load_gateway_config_from_env,
+        refining_root_ids: set[str] | None = None,
     ) -> None:
         self._image_store = image_store
         self._ledger = ledger
         self._upstream_gate = upstream_gate
         self._upstream_transport = upstream_transport
         self._config_loader = config_loader
+        self._refining_root_ids = (
+            refining_root_ids if refining_root_ids is not None else set()
+        )
 
     async def generate(self, request: GenerationRequest) -> GenerationOutcome:
         config = self._configured_gateway()
@@ -414,7 +406,7 @@ class ProductImageGenerator:
             size=request.size,
             quality=request.quality,
             output_format="png",
-            image_bytes=processed_bytes,
+            images=(UpstreamEditImage(processed_bytes, "input.jpg", "image/jpeg"),),
             cf_aig_token=config.cf_aig_token,
         )
         return await self._generate_product_image(
@@ -435,6 +427,25 @@ class ProductImageGenerator:
         )
         if parent is None:
             raise GenerationError(status_code=404, detail="未找到要微调的版本")
+        root_id = str(parent.get("root_id") or parent_id)
+        if root_id in self._refining_root_ids:
+            raise GenerationError(
+                status_code=409, detail="该成品图已有微调正在进行，请稍后重试。"
+            )
+        self._refining_root_ids.add(root_id)
+        try:
+            return await self._refine_revision(request, parent, root_id, started_at)
+        finally:
+            self._refining_root_ids.remove(root_id)
+
+    async def _refine_revision(
+        self,
+        request: RefinementRequest,
+        parent: dict[str, Any],
+        root_id: str,
+        started_at: float,
+    ) -> GenerationOutcome:
+        parent_id = parent["id"]
         parent_filename = parent.get("filename")
         product = (
             self._image_store.resolve_product_image(parent_filename)
@@ -475,7 +486,6 @@ class ProductImageGenerator:
             else None
         )
 
-        root_id = str(parent.get("root_id") or parent_id)
         root = (
             parent
             if root_id == parent_id
@@ -513,10 +523,7 @@ class ProductImageGenerator:
             ),
             size="auto",
             output_format="png",
-            image_bytes=parent_image.image_bytes,
-            image_filename=parent_image.filename,
-            image_mime_type=parent_image.mime_type,
-            additional_images=(source_image,) if source_image is not None else (),
+            images=(parent_image, source_image) if source_image else (parent_image,),
         )
         return await self._generate_product_image(
             upstream_request,

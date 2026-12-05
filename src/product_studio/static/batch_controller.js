@@ -884,18 +884,13 @@
       return items.filter((entry) => entry.status === "done" && entry.result);
     }
 
-    function setActiveRevision(item, revision) {
-      item.activeRevisionId = revision.id ?? null;
-      item.result = revision;
-    }
-
     function selectRevision(uid, revisionId) {
       const item = findItem(uid);
       if (item?.status !== "done") return false;
       const revision = item.revisions.find((entry) => entry.id === revisionId);
       if (!revision) return false;
       if (item.result !== revision) {
-        setActiveRevision(item, revision);
+        item.result = revision;
         emit("item", { uid, reason: "revision_selected" });
       }
       return true;
@@ -907,8 +902,23 @@
       for (const item of getCompletedItems()) {
         if (revisionRootId(item.result) !== rootId) continue;
         const matching = historyRevisions.filter((entry) => revisionRootId(entry) === rootId);
-        item.revisions = mergeRevisions(item.revisions, [...matching, revision]);
+        item.revisions = mergeRevisions(matching, [...item.revisions, revision]);
         selectRevision(item.uid, revision.id);
+      }
+    }
+
+    function syncHistoryLineages(lineages) {
+      const revisionsByRoot = new Map(lineages.map((lineage) => [
+        revisionRootId(lineage), lineage.revisions,
+      ]));
+      for (const item of getCompletedItems()) {
+        const revisions = revisionsByRoot.get(revisionRootId(item.result));
+        if (!revisions?.length) continue;
+        const activeRevisionId = item.activeRevisionId;
+        item.revisions = revisions;
+        item.result = revisions.find((revision) => revision.id === activeRevisionId) ?? revisions.at(-1);
+        const reason = item.activeRevisionId === activeRevisionId ? "revisions_synced" : "revision_selected";
+        emit("item", { uid: item.uid, reason });
       }
     }
 
@@ -919,6 +929,30 @@
         refineError: "",
         ...refinements.get(rootId),
       };
+    }
+
+    function getRefinementParentId(revisions, defaultId) {
+      const selected = revisions.find((revision) => revision.id === defaultId);
+      const state = refinements.get(revisionRootId(selected));
+      const failedParentId = state?.refineOptions.parentId;
+      return state?.refineError && revisions.some((revision) => revision.id === failedParentId)
+        ? failedParentId
+        : defaultId;
+    }
+
+    function getRefinementForm(parent, currentValues) {
+      const state = getRefinementState(revisionRootId(parent));
+      const retained = state.refineOptions?.parentId === parent.id ? state.refineOptions : null;
+      const values = {
+        edit_instruction: retained ? state.refineDraft : "",
+        model: retained?.model ?? parent.model ?? "",
+        quality: retained?.quality ?? parent.quality ?? "",
+      };
+      const refineError = retained ? state.refineError : "";
+      const retrying = Boolean(refineError) && (!currentValues ||
+        (currentValues.edit_instruction.trim() === values.edit_instruction.trim() &&
+          currentValues.model === values.model && currentValues.quality === values.quality));
+      return { ...values, refining: state.refining, refineError, retrying };
     }
 
     async function runRefinement(parent, {
@@ -1087,7 +1121,9 @@
           startedAt: null,
           result: null,
           revisions: [],
-          activeRevisionId: null,
+          get activeRevisionId() {
+            return this.result?.id ?? null;
+          },
           error: "",
         };
         items.push(item);
@@ -1196,7 +1232,7 @@
         }
         item.status = "done";
         item.revisions = [data];
-        setActiveRevision(item, data);
+        item.result = data;
       } catch (err) {
         item.status = "error";
         item.error = formatFriendlyError(err && err.message ? err.message : "未知错误");
@@ -1497,7 +1533,10 @@
       findItem,
       getCompletedItems,
       selectRevision,
+      syncHistoryLineages,
       getRefinementState,
+      getRefinementParentId,
+      getRefinementForm,
       runRefinement,
       addFiles,
       removeItem,

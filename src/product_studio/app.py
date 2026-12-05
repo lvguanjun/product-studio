@@ -103,6 +103,7 @@ def get_upstream_transport(request: Request) -> UpstreamImageTransport:
 
 
 def get_product_image_generator(
+    request: Request,
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
     upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
@@ -115,6 +116,7 @@ def get_product_image_generator(
         ledger=ledger,
         upstream_gate=upstream_gate,
         upstream_transport=upstream_transport,
+        refining_root_ids=cast(set[str], request.app.state.refining_root_ids),
     )
 
 
@@ -411,6 +413,7 @@ def create_app(
     app.state.settings_store = resolved_settings_store
     app.state.upstream_gate = resolved_upstream_gate
     app.state.upstream_transport = resolved_upstream_transport
+    app.state.refining_root_ids = set()
     app.middleware("http")(basic_auth_middleware)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(router)

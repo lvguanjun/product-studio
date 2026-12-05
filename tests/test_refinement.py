@@ -1,18 +1,24 @@
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import zipfile
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from conftest import ClientFactory, FakeUpstreamTransport, UpstreamOutcome
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from product_studio.balance import BalanceConfig
-from product_studio.generation import UpstreamImageEditResponse, UpstreamTimeoutError
+from product_studio.generation import (
+    UpstreamImageEditRequest,
+    UpstreamImageEditResponse,
+    UpstreamTimeoutError,
+)
 from product_studio.upstream_gate import UpstreamGate, UpstreamGateConfig
 
 
@@ -224,13 +230,18 @@ def test_refinement_falls_back_to_legacy_product_image_and_fidelity_rules(
     ):
         del legacy[key]
     if source_state == "missing":
+        del legacy["id"]
         del legacy["source_id"]
     elif source_state == "deleted":
         (tmp_path / ".sources" / f"{root['source_id']}.jpg").unlink()
     sidecar.write_text(json.dumps(legacy), encoding="utf-8")
     (tmp_path / ".raw" / f"{root['id']}.png").unlink()
 
-    revision = _refine(client, api_env, root["id"], "Remove the small smudge.")
+    history_record = client.get("/api/history", headers=api_env).json()["items"][0]
+    assert history_record["id"] == history_record["root_id"] == root["id"]
+    revision = _refine(
+        client, api_env, history_record["id"], "Remove the small smudge."
+    )
 
     submitted = fake_upstream_transport.requests[-1]
     assert (
@@ -502,6 +513,70 @@ def test_refinement_failures_preserve_existing_revisions_and_balance(
     assert {
         path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()
     } == before
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("first_status", [200, 504])
+async def test_only_one_refinement_per_lineage_can_dispatch_at_a_time(
+    first_status: int,
+    make_client: ClientFactory,
+    api_env: dict[str, str],
+    fake_upstream_transport: FakeUpstreamTransport,
+) -> None:
+    client = make_client(
+        upstream_gate=UpstreamGate(
+            UpstreamGateConfig(max_concurrency=3, ipm_limit=0, max_retries=0)
+        ),
+    )
+    upstream_response = fake_upstream_transport.set_image_response(
+        _cropped_product_png()
+    )
+    root = _generate(client, api_env, export_size="native")
+    child = _refine(client, api_env, root["id"], "Soften the shadow.")
+    other_root = _generate(client, api_env, export_size="native")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_for_release(
+        request: UpstreamImageEditRequest,
+    ) -> UpstreamImageEditResponse:
+        entered.set()
+        await release.wait()
+        if first_status == 504:
+            raise UpstreamTimeoutError("timed out")
+        return upstream_response
+
+    fake_upstream_transport.enqueue(wait_for_release)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=client.app),
+        base_url="http://testserver",
+        headers=api_env,
+    ) as async_client:
+
+        async def refine(parent_id: str) -> httpx.Response:
+            return await async_client.post(
+                "/api/refine",
+                json={"parent_id": parent_id, "edit_instruction": "Clean the corner."},
+            )
+
+        first = asyncio.create_task(refine(root["id"]))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            conflict = await asyncio.wait_for(refine(child["id"]), timeout=5)
+            assert conflict.status_code == 409, conflict.text
+            assert conflict.json()["detail"]
+            assert fake_upstream_transport.call_count == 4
+            other = await asyncio.wait_for(refine(other_root["id"]), timeout=5)
+            assert other.status_code == 200, other.text
+        finally:
+            release.set()
+            first_response = await first
+
+        assert first_response.status_code == first_status, first_response.text
+        retry = await refine(child["id"])
+        assert retry.status_code == 200, retry.text
+        assert retry.json()["parent_id"] == child["id"]
+        assert fake_upstream_transport.call_count == 6
 
 
 def test_refinement_shares_the_generation_rate_limit(

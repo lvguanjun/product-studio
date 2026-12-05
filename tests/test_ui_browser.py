@@ -638,8 +638,12 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       strip.querySelector("button").click();
       const form = byId("compareRefinementForm");
       const instruction = byId("refinementInstruction");
+      const model = byId("refinementModel");
+      const quality = byId("refinementQuality");
       const submit = byId("submitRefinement");
       instruction.value = "Keep box";
+      model.value = "gpt-image-2.5-sunburst";
+      quality.value = "low";
       form.requestSubmit();
       await waitFor(() => pending.length === 1);
       byId("closeModalBtn").click();
@@ -650,12 +654,23 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       byId("closeModalBtn").click();
       byId("tabHistory").click();
       open("mug.gif");
-      const requestFailed = () => Response.json({ detail: "Try again" }, { status: 500 });
-      pending[0].resolve(requestFailed());
+      pending[0].resolve(Response.json({ detail: "Already refining" }, { status: 409 }));
       await waitFor(() => !submit.disabled);
-      const preservesDraft = instruction.value === "Keep box" && activeVersion() === "v2";
+      const failureKeepsSelection = activeVersion() === "v2";
+      byId("closeModalBtn").click();
+      open("mug.gif");
+      const restoresRetry = () => activeVersion() === "v1" &&
+        instruction.value === "Keep box" && model.value === "gpt-image-2.5-sunburst" &&
+        quality.value === "low" && submit.textContent === "重试微调" &&
+        byId("refinementStatus").textContent.includes("Already refining");
+      const preservesDraft = restoresRetry();
+      strip.querySelectorAll("button")[1].click();
+      const switchedUsesDefaults = activeVersion() === "v2" && instruction.value === "" &&
+        model.value === prior.model && quality.value === prior.quality &&
+        submit.textContent === "开始微调";
       strip.querySelector("button").click();
-      form.requestSubmit();
+      const switchingBackRestoresRetry = restoresRetry();
+      submit.click();
       await waitFor(() => pending.length === 2);
       const fresh = product("mug-new", root.id, root.id, "Keep box");
       pending[1].resolve(Response.json(fresh));
@@ -702,15 +717,21 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       byId("tabBatch").click();
       const batchDownloads = Array.from(document.querySelectorAll("#cardGrid a[download]"),
         (link) => [link.href.split("#").at(-1), link.download]);
+      document.querySelector("#cardGrid [data-compare-entry='refine']").click();
+      const batchRevisions = Array.from(strip.querySelectorAll("button"), (button) =>
+        [button.dataset.revisionId, button.textContent, button.getAttribute("aria-pressed")]);
+      byId("closeModalBtn").click();
       const batchZip = [byId("mobileBatchExportBtn"), byId("batchExportBtn")]
         .find((button) => button.getBoundingClientRect().width > 0);
       batchZip.click();
       await waitFor(() => zipRequests.length === 3);
       return { initialBadgeVisible, startsAtLatest, sourceByDefault, comparesParent, switchesBackToSource,
-        sharedGuard, revisionZipHiddenInBatch, preservesDraft, cleanDownload, refreshKeepsSelection,
+        sharedGuard, revisionZipHiddenInBatch, failureKeepsSelection, preservesDraft,
+        switchedUsesDefaults, switchingBackRestoresRetry, cleanDownload, refreshKeepsSelection,
         navigationUpdated, overflows,
         focusRestored, legacyNotice, legacySingleImage,
-        legacyDefaultsToParent, navigationTracksReordering, batchDownloads, zipRequests,
+        legacyDefaultsToParent, navigationTracksReordering, batchDownloads, batchRevisions, zipRequests,
+        retriedSameRequest: JSON.stringify(pending[0].request) === JSON.stringify(pending[1].request),
         parents: pending.map(({ request }) => request.parent_id),
       };
         """,
@@ -726,7 +747,10 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
         "switchesBackToSource": True,
         "sharedGuard": True,
         "revisionZipHiddenInBatch": True,
+        "failureKeepsSelection": True,
         "preservesDraft": True,
+        "switchedUsesDefaults": True,
+        "switchingBackRestoresRetry": True,
         "cleanDownload": True,
         "refreshKeepsSelection": True,
         "navigationUpdated": True,
@@ -740,6 +764,13 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
             ["mug-new", "product_white.png"],
             ["box.gif", "product_white.png"],
         ],
+        "batchRevisions": [
+            ["mug.gif", "v1", "false"],
+            ["mug-edit", "v2", "false"],
+            ["mug-external", "v3", "false"],
+            ["mug-new", "v4", "true"],
+        ],
+        "retriedSameRequest": True,
         "zipRequests": [
             ["mug.gif_product_white.png"],
             ["legacy-edit_product_white.png", "mug-new_product_white.png"],

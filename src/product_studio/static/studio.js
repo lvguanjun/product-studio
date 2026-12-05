@@ -29,7 +29,8 @@ let historyItems = [];
 let historyLoadId = 0;
 let inspectBg = "white";
 let safeFrameOn = false;
-let activeCompareUid = null;
+let activeBatchCompareUid = null;
+let activeHistoryCompareRootId = null;
 let activeCompareMode = "batch";
 let activeCompareView = null;
 let activeDialogResolver = null;
@@ -1159,10 +1160,11 @@ function handleControllerChange(snapshot, event) {
       patchCardElement(item, snapshot.generationDisabled);
       if (
         activeCompareMode === "batch" &&
-        activeCompareUid === item.uid &&
+        activeBatchCompareUid === item.uid &&
         item.status === "done"
       ) {
         if (event.detail.reason === "revision_selected") renderCompareModalForBatch(item);
+        if (event.detail.reason === "revisions_synced") refreshCompareRevisions(item.revisions);
         if (event.detail.reason === "preview_ready") {
           activeCompareView.sourceUrl = item.previewUrl;
           renderCompareReference(activeCompareView.reference);
@@ -1409,16 +1411,23 @@ function updateRefinementSubmit() {
     refining || batchController.isGenerationDisabled();
 }
 
+function readRefinementValues() {
+  return {
+    edit_instruction: document.getElementById("refinementInstruction").value,
+    model: document.getElementById("refinementModel").value,
+    quality: document.getElementById("refinementQuality").value,
+  };
+}
+
 function renderRefinementStatus() {
-  const { refining, refineDraft, refineError } =
-    batchController.getRefinementState(activeCompareView.rootId);
-  const instruction = document.getElementById("refinementInstruction");
-  if (instruction.value !== refineDraft) instruction.value = refineDraft;
-  instruction.readOnly = refining;
+  const { refining, refineError, retrying } = batchController.getRefinementForm(
+    activeCompareView.productImage, readRefinementValues()
+  );
+  document.getElementById("refinementInstruction").readOnly = refining;
   document.getElementById("refinementModel").disabled = refining;
   document.getElementById("refinementQuality").disabled = refining;
   updateRefinementSubmit();
-  document.getElementById("submitRefinement").textContent = refineError ? "重试微调" : "开始微调";
+  document.getElementById("submitRefinement").textContent = retrying ? "重试微调" : "开始微调";
   const status = document.getElementById("refinementStatus");
   status.textContent = refining ? "正在后台微调…" : refineError;
   status.hidden = !status.textContent;
@@ -1458,22 +1467,21 @@ function focusCompareRevision(strip, revisionId) {
 }
 
 function renderCompareRefinement() {
-  const { productImage, onSelectRevision, rootId } = activeCompareView;
+  const { productImage, onSelectRevision } = activeCompareView;
   const form = document.getElementById("compareRefinementForm");
   form.hidden = !onSelectRevision;
   if (form.hidden) return;
   const model = document.getElementById("refinementModel");
   const models = batchController.getSnapshot().modelCatalog;
-  const { refineOptions } = batchController.getRefinementState(rootId);
-  const retained = refineOptions?.parentId === productImage.id ? refineOptions : null;
-  const selectedModel = retained?.model ?? productImage.model ?? "";
+  const { edit_instruction, model: selectedModel, quality } = batchController.getRefinementForm(productImage);
   renderModelOptions(model, models, selectedModel);
   if (selectedModel && !models.some((entry) => entry.id === selectedModel)) {
     model.append(new Option(selectedModel, selectedModel));
   }
   model.prepend(new Option("沿用模型", ""));
   model.value = selectedModel;
-  document.getElementById("refinementQuality").value = retained?.quality ?? productImage.quality ?? "";
+  document.getElementById("refinementQuality").value = quality;
+  document.getElementById("refinementInstruction").value = edit_instruction;
   document.getElementById("refinementSourceNotice").hidden = Boolean(productImage.source_url);
   renderRefinementStatus();
 }
@@ -1515,7 +1523,8 @@ function updateCompareNavigation(index, count) {
 
 function renderCompareModalForBatch(item) {
   const completed = batchController.getCompletedItems();
-  activeCompareUid = item.uid;
+  activeBatchCompareUid = item.uid;
+  activeHistoryCompareRootId = null;
   activeCompareMode = "batch";
   renderCompareModal({
     name: item.name,
@@ -1571,6 +1580,8 @@ function handleCompareModalKeyDown(event) {
 function openCompareModal(uid) {
   const item = batchController.findItem(uid);
   if (item?.status !== "done" || !item.result) return;
+  const parentId = batchController.getRefinementParentId(item.revisions, item.activeRevisionId);
+  if (parentId !== item.activeRevisionId) batchController.selectRevision(uid, parentId);
   renderCompareModalForBatch(item);
   showCompareModal();
 }
@@ -1578,16 +1589,18 @@ function openCompareModal(uid) {
 function openHistoryPreviewModal(index) {
   const item = historyItems[index];
   if (!item) return;
-  renderCompareModalForHistory(item);
+  const parentId = batchController.getRefinementParentId(item.revisions ?? [item], item.id);
+  renderCompareModalForHistory(item, parentId);
   showCompareModal();
 }
 
-function renderCompareModalForHistory(item, revisionId = item.id) {
+function renderCompareModalForHistory(item, revisionId) {
   const rootId = BatchController.revisionRootId(item);
   const revisions = item.revisions ?? [item];
   const productImage = revisions.find((entry) => entry.id === revisionId) ?? item;
   activeCompareMode = "history";
-  activeCompareUid = rootId;
+  activeBatchCompareUid = null;
+  activeHistoryCompareRootId = rootId;
   renderCompareModal({
     name: item.orig_name,
     index: historyItems.findIndex((entry) => BatchController.revisionRootId(entry) === rootId),
@@ -1638,15 +1651,15 @@ function showCompareModal() {
 
 function stepCompareModal(delta) {
   if (activeCompareMode === "history") {
-    const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === activeCompareUid);
+    const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === activeHistoryCompareRootId);
     const next = index + delta;
     if (index >= 0 && next >= 0 && next < historyItems.length) openHistoryPreviewModal(next);
     return;
   }
   const list = batchController.getCompletedItems();
-  const idx = list.findIndex((entry) => entry.uid === activeCompareUid);
+  const idx = list.findIndex((entry) => entry.uid === activeBatchCompareUid);
   const nextIdx = idx + delta;
-  if (nextIdx >= 0 && nextIdx < list.length) renderCompareModalForBatch(list[nextIdx]);
+  if (nextIdx >= 0 && nextIdx < list.length) openCompareModal(list[nextIdx].uid);
 }
 
 function updateSlider(val) {
@@ -1661,7 +1674,8 @@ function closeModal() {
   const modal = document.getElementById("compareModal");
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
-  activeCompareUid = null;
+  activeBatchCompareUid = null;
+  activeHistoryCompareRootId = null;
   activeCompareView = null;
   renderComparePrompt();
   overlayStack.close("compare-modal");
@@ -1694,6 +1708,7 @@ async function loadHistory({ background = false } = {}) {
     const data = await response.json();
     if (loadId !== historyLoadId) return;
     historyItems = data.items || [];
+    batchController.syncHistoryLineages(historyItems);
     renderHistoryGrid();
     refreshHistoryCompare();
   } catch {
@@ -1712,7 +1727,7 @@ function updateHistoryRevision(rootId, revision) {
   if (updated === historyItems) return;
   historyItems = updated;
   renderHistoryGrid();
-  if (activeCompareMode === "history" && activeCompareUid === rootId) {
+  if (activeCompareMode === "history" && activeHistoryCompareRootId === rootId) {
     renderCompareModalForHistory(findHistoryLineage(rootId), revision.id);
   } else {
     refreshHistoryCompare();
@@ -1721,10 +1736,12 @@ function updateHistoryRevision(rootId, revision) {
 
 function refreshHistoryCompare() {
   if (activeCompareMode !== "history" || !activeCompareView) return;
-  const group = findHistoryLineage(activeCompareUid);
+  const group = findHistoryLineage(activeHistoryCompareRootId);
   updateCompareNavigation(historyItems.indexOf(group), historyItems.length);
-  if (!group) return;
-  const revisions = group.revisions ?? [group];
+  if (group) refreshCompareRevisions(group.revisions ?? [group]);
+}
+
+function refreshCompareRevisions(revisions) {
   const previous = activeCompareView.revisions;
   activeCompareView.revisions = revisions;
   activeCompareView.parent = revisions.find((entry) => entry.id === activeCompareView.productImage.parent_id);
@@ -1824,6 +1841,7 @@ function bindStudioEvents() {
     const filename = activeCompareView?.productImage.filename;
     if (filename) void downloadZipByNames([filename], event.currentTarget);
   });
+  document.getElementById("compareRefinementForm").addEventListener("input", renderRefinementStatus);
   document.getElementById("compareRefinementForm").addEventListener("submit", (event) => {
     event.preventDefault();
     const instruction = document.getElementById("refinementInstruction");
@@ -1833,9 +1851,7 @@ function bindStudioEvents() {
       return;
     }
     void batchController.runRefinement(activeCompareView.productImage, {
-      edit_instruction: instruction.value,
-      model: document.getElementById("refinementModel").value,
-      quality: document.getElementById("refinementQuality").value,
+      ...readRefinementValues(),
       historyRevisions: activeCompareMode === "history" ? activeCompareView.revisions : undefined,
     });
   });

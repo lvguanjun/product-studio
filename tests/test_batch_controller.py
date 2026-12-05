@@ -173,6 +173,60 @@ def test_refinement_guards_each_lineage_and_preserves_failed_drafts_for_retry() 
 
 
 @pytest.mark.node
+def test_refinement_form_restores_failed_parent_and_overrides() -> None:
+    result = _run_node(
+        """
+        const root = { id: "mug", model: "gpt-image-2.5-sunburst", quality: "medium" };
+        const newest = {
+          id: "edit", root_id: root.id, model: "gpt-image-2.6-sunburst", quality: "high",
+        };
+        const revisions = [root, newest];
+        const controller = bc.createBatchController({ adapters: {
+          refineImage: async () => ({ ok: false, status: 409, data: { detail: "Already refining" } }),
+        } });
+        const inherited = controller.getRefinementForm(root);
+        const options = { edit_instruction: "Restore badge", model: newest.model, quality: "low" };
+        await controller.runRefinement(root, options);
+        return {
+          inherited,
+          reopened: controller.getRefinementParentId(revisions, newest.id),
+          failed: controller.getRefinementForm(root, options),
+          edited: controller.getRefinementForm(root, { ...options, quality: "medium" }).retrying,
+          switched: controller.getRefinementForm(newest),
+        };
+        """
+    )
+    assert result == {
+        "inherited": {
+            "edit_instruction": "",
+            "model": "gpt-image-2.5-sunburst",
+            "quality": "medium",
+            "refining": False,
+            "refineError": "",
+            "retrying": False,
+        },
+        "reopened": "mug",
+        "failed": {
+            "edit_instruction": "Restore badge",
+            "model": "gpt-image-2.6-sunburst",
+            "quality": "low",
+            "refining": False,
+            "refineError": "Already refining",
+            "retrying": True,
+        },
+        "edited": False,
+        "switched": {
+            "edit_instruction": "",
+            "model": "gpt-image-2.6-sunburst",
+            "quality": "high",
+            "refining": False,
+            "refineError": "",
+            "retrying": False,
+        },
+    }
+
+
+@pytest.mark.node
 def test_exports_use_active_revisions_at_the_start_of_export() -> None:
     result = _run_node(
         """
@@ -268,21 +322,39 @@ def test_history_refinement_syncs_matching_batch_lineage_and_isolates_exports() 
         await controller.exportToZip();
         const items = controller.getSnapshot().items;
         const selected = controller.selectRevision(items[0].uid, historyEdit.id);
+        const intervening = product("mug-external", "mug", historyEdit.id, 4);
+        const latest = items[0].result;
+        controller.syncHistoryLineages([
+          { ...latest, revisions: [root, historyEdit, intervening, latest] },
+          { ...historyOnly, revisions: [historyOnly] },
+        ]);
+        await controller.exportToZip();
+        const describeItems = (entries) => entries.map(({ activeRevisionId, revisions }) => ({
+          activeRevisionId, revisions: revisions.map(({ id }) => id),
+        }));
         return {
-          zips, selected,
-          items: items.map(({ activeRevisionId, revisions }) => ({
-            activeRevisionId, revisions: revisions.map(({ id }) => id),
-          })),
+          zips, selected, items: describeItems(items),
+          refreshed: describeItems(controller.getSnapshot().items),
         };
         """
     )
     assert result == {
-        "zips": [["mug-new.png", "box.png"]],
+        "zips": [
+            ["mug-new.png", "box.png"],
+            ["mug-history-edit.png", "box.png"],
+        ],
         "selected": True,
         "items": [
             {
                 "activeRevisionId": "mug-new",
                 "revisions": ["mug", "mug-history-edit", "mug-new"],
+            },
+            {"activeRevisionId": "box", "revisions": ["box"]},
+        ],
+        "refreshed": [
+            {
+                "activeRevisionId": "mug-history-edit",
+                "revisions": ["mug", "mug-history-edit", "mug-external", "mug-new"],
             },
             {"activeRevisionId": "box", "revisions": ["box"]},
         ],

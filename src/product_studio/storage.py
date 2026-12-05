@@ -158,6 +158,18 @@ def _source_image_reference(source_id: str) -> tuple[str, str]:
     return filename, f"/api/sources/{filename}"
 
 
+def _normalize_revision_record(path: Path, record: dict[str, Any]) -> dict[str, Any]:
+    item_id = record.get("id")
+    revision_id = item_id if isinstance(item_id, str) and item_id else path.stem
+    root_id = record.get("root_id")
+    return {
+        **record,
+        "id": revision_id,
+        "root_id": root_id if isinstance(root_id, str) and root_id else revision_id,
+        "parent_id": record.get("parent_id"),
+    }
+
+
 class ProductImageStore:
     def __init__(self, output_dir: Path) -> None:
         self._output_dir = Path(output_dir)
@@ -227,18 +239,30 @@ class ProductImageStore:
         return meta
 
     def get_revision_record(self, item_id: str) -> dict[str, Any] | None:
-        if not REVISION_ID_RE.fullmatch(item_id):
+        if not item_id:
             return None
-        path = _resolve_contained_file(self._output_dir, f"{item_id}.json")
+        if REVISION_ID_RE.fullmatch(item_id):
+            path = self._output_dir / f"{item_id}.json"
+            record = self._read_sidecar(path)
+            if record is not None:
+                revision = _normalize_revision_record(path, record)
+                if revision["id"] == item_id:
+                    return revision
+        for path, record in self._iter_sidecar_records():
+            revision = _normalize_revision_record(path, record)
+            if revision["id"] == item_id:
+                return revision
+        return None
+
+    def _read_sidecar(self, meta_file: Path) -> dict[str, Any] | None:
+        path = _resolve_contained_file(self._output_dir, meta_file.name)
         if path is None:
             return None
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return (
-            record if isinstance(record, dict) and record.get("id") == item_id else None
-        )
+        return record if isinstance(record, dict) else None
 
     def resolve_raw_image(self, item_id: str) -> Path | None:
         raw_dir = self._output_dir / ".raw"
@@ -295,13 +319,9 @@ class ProductImageStore:
         if not self._output_dir.exists():
             return
         for meta_file in sorted(self._output_dir.glob("*.json")):
-            try:
-                record = json.loads(meta_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(record, dict):
-                continue
-            yield meta_file, record
+            record = self._read_sidecar(meta_file)
+            if record is not None:
+                yield meta_file, record
 
     def list_history(self, limit: int = 40) -> list[dict[str, Any]]:
         if limit <= 0:
@@ -310,7 +330,8 @@ class ProductImageStore:
         from product_studio.balance import resolve_record_cost
 
         lineages: dict[str, list[dict[str, Any]]] = {}
-        for path, record in self._iter_sidecar_records():
+        for path, sidecar in self._iter_sidecar_records():
+            record = _normalize_revision_record(path, sidecar)
             raw_filename = record.get("filename")
             if not isinstance(raw_filename, str):
                 continue
@@ -323,15 +344,6 @@ class ProductImageStore:
                 record["cost_source"] = cost_source
             if not record.get("export_filename"):
                 record["export_filename"] = resolved_img.export_filename
-            item_id = record.get("id")
-            root_id = record.get("root_id")
-            record["id"] = (
-                item_id if isinstance(item_id, str) and item_id else path.stem
-            )
-            record["root_id"] = (
-                root_id if isinstance(root_id, str) and root_id else record["id"]
-            )
-            record.setdefault("parent_id", None)
             lineages.setdefault(record["root_id"], []).append(record)
 
         def revision_order(record: dict[str, Any]) -> tuple[float, str]:

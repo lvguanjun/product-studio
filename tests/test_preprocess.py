@@ -106,10 +106,10 @@ def test_generate_uploads_jpeg_and_ignores_removed_preprocess_toggle_params(
 
     assert resp.status_code == 200
     assert fake_upstream_transport.call_count == 1
-    sent = fake_upstream_transport.requests[0]
-    assert sent.image_filename == "input.jpg"
-    assert sent.image_mime_type == "image/jpeg"
-    uploaded_image = Image.open(io.BytesIO(sent.image_bytes))
+    (source,) = fake_upstream_transport.requests[0].images
+    assert source.filename == "input.jpg"
+    assert source.mime_type == "image/jpeg"
+    uploaded_image = Image.open(io.BytesIO(source.image_bytes))
     assert uploaded_image.format == "JPEG"
     assert uploaded_image.size == (819, 2048)
 
@@ -138,16 +138,17 @@ def test_generate_accepts_heic_source_image_and_exports_standard_format(
     assert body["mime"] == "image/png"
     assert fake_upstream_transport.call_count == 1
     sent = fake_upstream_transport.requests[0]
-    assert sent.image_filename == "input.jpg"
-    assert sent.image_mime_type == "image/jpeg"
-    uploaded_image = Image.open(io.BytesIO(sent.image_bytes))
+    (source,) = sent.images
+    assert source.filename == "input.jpg"
+    assert source.mime_type == "image/jpeg"
+    uploaded_image = Image.open(io.BytesIO(source.image_bytes))
     assert uploaded_image.format == "JPEG"
     assert uploaded_image.size == (2048, 1024)
 
     source_path = tmp_path / ".sources" / f"{body['source_id']}.jpg"
     first_stat = source_path.stat()
-    assert source_path.read_bytes() == sent.image_bytes
-    assert sent.image_bytes != heic_source_image
+    assert source_path.read_bytes() == source.image_bytes
+    assert source.image_bytes != heic_source_image
     audit_fields = ("source_id", "source_url", "prompt")
     audit = {field: body[field] for field in audit_fields}
     assert audit["prompt"] == sent.prompt == "白底\n保留  包装"
@@ -155,7 +156,7 @@ def test_generate_accepts_heic_source_image_and_exports_standard_format(
     assert {field: sidecar[field] for field in audit_fields} == audit
     source_response = client.get(audit["source_url"], headers=api_env)
     assert source_response.status_code == 200
-    assert source_response.content == sent.image_bytes
+    assert source_response.content == source.image_bytes
 
     repeated = client.post(
         "/api/generate",
