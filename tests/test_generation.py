@@ -5,6 +5,7 @@ import base64
 import io
 import json
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from email import policy
 from email.parser import BytesParser
@@ -578,6 +579,37 @@ async def test_httpx_transport_reuses_client_until_closed(
     assert (await transport.edit_image(upstream_edit_request)).status_code == 200
     assert len(http_clients) == 2
     await transport.aclose()
+
+
+@pytest.mark.anyio
+async def test_httpx_transport_does_not_replay_upstream_cookies(
+    upstream_edit_request: UpstreamImageEditRequest,
+) -> None:
+    received_headers: list[tuple[str, str | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        received_headers.append(
+            (request.headers["Authorization"], request.headers.get("Cookie"))
+        )
+        return httpx.Response(200, headers={"Set-Cookie": "session=test; Path=/"})
+
+    transport = HttpxUpstreamImageTransport(http_transport=httpx.MockTransport(handler))
+    alternate_request = replace(
+        upstream_edit_request, api_key=f"{upstream_edit_request.api_key}-alternate"
+    )
+    try:
+        await transport.edit_image(upstream_edit_request)
+        await transport.edit_image(upstream_edit_request)
+        await transport.edit_image(alternate_request)
+    finally:
+        await transport.aclose()
+
+    original_auth = f"Bearer {upstream_edit_request.api_key}"
+    assert received_headers == [
+        (original_auth, None),
+        (original_auth, None),
+        (f"Bearer {alternate_request.api_key}", None),
+    ]
 
 
 @pytest.mark.anyio

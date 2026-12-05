@@ -335,7 +335,7 @@ def test_refinement_falls_back_to_legacy_product_image_and_fidelity_rules(
 
 
 @pytest.mark.parametrize("unreadable_image", ["raw", "source", "export"])
-def test_refinement_warns_when_an_input_image_is_unreadable(
+def test_refinement_warns_when_a_raw_or_exported_revision_or_retained_source_image_is_unreadable(
     make_client: ClientFactory,
     api_env: dict[str, str],
     fake_upstream_transport: FakeUpstreamTransport,

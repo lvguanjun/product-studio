@@ -201,8 +201,12 @@ def _resolve_contained_file(directory: Path, filename: str) -> Path | None:
         resolved = candidate.resolve(strict=True)
         if resolved.parent == directory.resolve() and resolved.is_file():
             return resolved
-    except (OSError, RuntimeError):
-        pass
+    except FileNotFoundError:
+        return None
+    except (OSError, RuntimeError) as exc:
+        logger.warning(
+            "Unable to resolve contained file %s (%s)", candidate, type(exc).__name__
+        )
     return None
 
 

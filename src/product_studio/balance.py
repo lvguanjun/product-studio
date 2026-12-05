@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal, NotRequired, TypedDict, cast
+from typing import Literal, NotRequired, TypedDict, TypeGuard, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from product_studio import catalog
@@ -150,7 +150,7 @@ def _sum_entries_cost(entries: list[LedgerEntry]) -> float:
     return round(sum(float(entry["cost_usd"]) for entry in entries), 6)
 
 
-def _is_valid_ledger_entry(entry: object) -> bool:
+def _is_valid_ledger_entry(entry: object) -> TypeGuard[LedgerEntry]:
     if not isinstance(entry, dict):
         return False
     cost_usd = entry.get("cost_usd")
@@ -196,6 +196,7 @@ class BalanceLedger:
 
     def _load_or_init_bucket(self, key_fp: str, period: BillingPeriod) -> _LedgerBucket:
         bucket_path = self._bucket_path(key_fp, period.month)
+        entries_by_id: dict[str, LedgerEntry] = {}
         try:
             loaded: object = json.loads(bucket_path.read_text(encoding="utf-8"))
         except FileNotFoundError:
@@ -208,10 +209,14 @@ class BalanceLedger:
             )
         else:
             loaded_entries = loaded.get("entries") if isinstance(loaded, dict) else None
-            if isinstance(loaded_entries, list) and all(
-                _is_valid_ledger_entry(entry) for entry in loaded_entries
-            ):
-                return cast(_LedgerBucket, loaded)
+            if isinstance(loaded_entries, list):
+                valid_entries = [
+                    entry for entry in loaded_entries if _is_valid_ledger_entry(entry)
+                ]
+                if len(valid_entries) == len(loaded_entries):
+                    return cast(_LedgerBucket, loaded)
+                for entry in valid_entries:
+                    entries_by_id.setdefault(entry["item_id"], entry)
             logger.warning(
                 "Rebuilding balance ledger with invalid entries in %s", bucket_path
             )
@@ -233,19 +238,20 @@ class BalanceLedger:
             key_fingerprint=key_fp,
             include_unfingerprinted=allow_legacy_without_fp,
         )
-        entries: list[LedgerEntry] = []
         for record in period_records:
+            item_id = record["id"]
+            if item_id in entries_by_id:
+                continue
             cost_usd, cost_source = catalog.resolve_record_cost(record)
-            entries.append(
-                {
-                    "item_id": record["id"],
-                    "model": str(record.get("model") or ""),
-                    "cost_usd": cost_usd,
-                    "cost_source": cost_source,
-                    "created_at": int(record["created_at"]),
-                }
-            )
+            entries_by_id[item_id] = {
+                "item_id": item_id,
+                "model": str(record.get("model") or ""),
+                "cost_usd": cost_usd,
+                "cost_source": cost_source,
+                "created_at": int(record["created_at"]),
+            }
 
+        entries = list(entries_by_id.values())
         tracked_used_usd = _sum_entries_cost(entries)
         bucket: _LedgerBucket = {
             "key_fingerprint": key_fp,

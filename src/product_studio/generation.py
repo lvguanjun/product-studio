@@ -11,8 +11,10 @@ import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from http.cookiejar import Cookie, CookieJar, DefaultCookiePolicy
 from pathlib import Path
 from typing import Any, Literal, Protocol
+from urllib.request import Request
 
 import httpx
 
@@ -151,6 +153,11 @@ class UpstreamTransportError(Exception):
     """Raised when an upstream image-edit request fails at the transport seam."""
 
 
+class _RejectUpstreamCookies(DefaultCookiePolicy):
+    def set_ok(self, cookie: Cookie, request: Request) -> bool:
+        return False
+
+
 class HttpxUpstreamImageTransport:
     def __init__(
         self,
@@ -208,6 +215,7 @@ class HttpxUpstreamImageTransport:
                     client = httpx.AsyncClient(
                         timeout=self._timeout_seconds,
                         transport=self._http_transport,
+                        cookies=CookieJar(policy=_RejectUpstreamCookies()),
                     )
                     self._clients[loop] = client
             for owner, retired_client in retired_clients:

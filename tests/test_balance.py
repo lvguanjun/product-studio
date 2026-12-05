@@ -194,6 +194,7 @@ def test_non_finite_env_floats_fall_back_to_defaults(
     "corruption",
     [
         pytest.param("json", id="bad-json"),
+        pytest.param("non-list", id="non-list-entries"),
         pytest.param(None, id="null-entry"),
         pytest.param({"cost_usd": "invalid"}, id="non-numeric-cost"),
         pytest.param({"cost_usd": True}, id="boolean-cost"),
@@ -206,7 +207,7 @@ def test_non_finite_env_floats_fall_back_to_defaults(
         pytest.param({"created_at": False}, id="invalid-timestamp"),
     ],
 )
-def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
+def test_ledger_recovery_preserves_valid_charges_and_backfills_legacy_records(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     corruption: dict[str, object] | str | None,
@@ -229,10 +230,11 @@ def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
     ledger_dir.mkdir(parents=True, exist_ok=True)
     bucket_path = ledger_dir / f"{fp}_2026-11.json"
     if isinstance(corruption, str):
-        bucket_path.write_text("{corrupt json", encoding="utf-8")
+        contents = "{corrupt json" if corruption == "json" else '{"entries": {}}'
+        bucket_path.write_text(contents, encoding="utf-8")
     else:
         valid_entry = {
-            "item_id": "stale_item",
+            "item_id": "charged_without_sidecar",
             "model": "gpt-image-2.5-sunburst",
             "cost_usd": 0.25,
             "cost_source": "usage",
@@ -240,14 +242,19 @@ def test_corrupt_bucket_rebuilds_and_still_backfills_legacy_outputs(
         }
         invalid_entry = None if corruption is None else {**valid_entry, **corruption}
         bucket_path.write_text(
-            json.dumps({"entries": [valid_entry, invalid_entry]}), encoding="utf-8"
+            json.dumps({"entries": [valid_entry, invalid_entry, valid_entry]}),
+            encoding="utf-8",
         )
 
     now = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
     ledger = BalanceLedger(tmp_path, config_loader=BalanceConfig, now_fn=lambda: now)
     status = ledger.get_status(key)
-    assert status["request_count"] == 1
-    assert status["used_usd"] == pytest.approx(0.05, abs=1e-6)
+    if isinstance(corruption, str):
+        assert status["request_count"] == 1
+        assert status["tracked_used_usd"] == 0.05
+    else:
+        assert status["request_count"] == 2
+        assert status["tracked_used_usd"] == 0.30
     assert ledger.get_status(key) == status
     assert "Rebuilding balance ledger" in caplog.text
     assert "2026-11" in caplog.text

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import zipfile
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -301,6 +302,38 @@ def test_history_and_revision_lookup_warn_when_skipping_unreadable_sidecars(
     caplog.clear()
     assert store.get_revision_record(item_id) is None
     assert f"Skipping Product Image sidecar {sidecar}" in caplog.text
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError, RuntimeError])
+def test_raw_revision_resolution_warns_only_on_unexpected_failures(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    error: type[Exception],
+) -> None:
+    revision_id = "aaaaaaaaaaaa"
+    raw_path = tmp_path / ".raw" / f"{revision_id}.png"
+    resolve = Path.resolve
+
+    def resolve_path(path: Path, strict: bool = False) -> Path:
+        if path == raw_path and error is not FileNotFoundError:
+            raise error("Unable to resolve raw Revision")
+        return resolve(path, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_path)
+
+    assert ProductImageStore(tmp_path).resolve_raw_image(revision_id) is None
+    warnings = caplog.record_tuples
+    if error is FileNotFoundError:
+        assert warnings == []
+    else:
+        assert warnings == [
+            (
+                "product_studio.storage",
+                logging.WARNING,
+                f"Unable to resolve contained file {raw_path} ({error.__name__})",
+            )
+        ]
 
 
 @pytest.mark.parametrize("stored_cost", [True, False, "invalid", None])

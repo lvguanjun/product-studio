@@ -126,11 +126,13 @@ def get_model_pricing(model_id: str) -> ModelTokenPricing | None:
 
 
 def _safe_non_negative_int(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
     try:
         parsed = int(value)
-    except (TypeError, ValueError):
+        return max(0, parsed) if math.isfinite(parsed) else 0
+    except (TypeError, ValueError, OverflowError):
         return 0
-    return max(0, parsed)
 
 
 def _extract_token_pair(
@@ -179,6 +181,8 @@ def calculate_generation_cost(
         + output_text_tokens * pricing.output_text_per_million
         + output_image_tokens * pricing.output_image_per_million
     ) / TOKENS_PER_MILLION
+    if not math.isfinite(cost_usd):
+        return FALLBACK_IMAGE_COST_USD, "fallback"
     return round(cost_usd, 6), "usage"
 
 
