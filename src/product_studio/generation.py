@@ -16,16 +16,25 @@ import httpx
 
 from product_studio.balance import (
     BalanceLedger,
-    calculate_generation_cost,
+    BalanceStatus,
     compute_key_fingerprint,
 )
-from product_studio.catalog import DEFAULT_MODEL_ID, MODELS_BY_ID, ModelId, QualityLevel
+from product_studio.catalog import (
+    DEFAULT_MODEL_ID,
+    MODELS_BY_ID,
+    CostSource,
+    ModelId,
+    QualityLevel,
+    calculate_generation_cost,
+)
 from product_studio.image_codec import (
+    PreprocessReport,
     postprocess_product_image,
     preprocess_source_image,
 )
 from product_studio.settings import ExportFormat, ExportSize
 from product_studio.storage import (
+    ProductImageMetadata,
     ProductImageStore,
     ProductImageWrite,
     infer_export_format,
@@ -206,8 +215,8 @@ class RefinementRequest:
 
 @dataclass(frozen=True)
 class GenerationOutcome:
-    metadata: dict[str, Any]
-    balance: dict[str, Any]
+    metadata: ProductImageMetadata
+    balance: BalanceStatus
 
     def to_response_payload(self) -> dict[str, Any]:
         return {**self.metadata, "balance": self.balance}
@@ -221,7 +230,7 @@ class GenerationError(Exception):
         detail: str,
         code: str | None = None,
         headers: Mapping[str, str] | None = None,
-        balance: dict[str, Any] | None = None,
+        balance: BalanceStatus | None = None,
     ) -> None:
         super().__init__(detail)
         self.status_code = status_code
@@ -248,7 +257,7 @@ class ApiNotConfiguredError(GenerationError):
 
 
 class BalanceThresholdExceededError(GenerationError):
-    def __init__(self, balance: dict[str, Any]) -> None:
+    def __init__(self, balance: BalanceStatus) -> None:
         super().__init__(
             status_code=402,
             code="BALANCE_BELOW_THRESHOLD",
@@ -328,9 +337,9 @@ class _ChargedGenerationOutcome:
     b64_image: str
     usage: dict[str, Any]
     cost_usd: float
-    cost_source: str
+    cost_source: CostSource
     created_at: float
-    balance: dict[str, Any]
+    balance: BalanceStatus
 
 
 def _extract_upstream_error_detail(response: UpstreamImageEditResponse) -> str:
@@ -450,7 +459,7 @@ class ProductImageGenerator:
     async def _refine_revision(
         self,
         request: RefinementRequest,
-        parent: dict[str, Any],
+        parent: ProductImageMetadata,
         root_id: str,
         started_at: float,
     ) -> GenerationOutcome:
@@ -500,7 +509,7 @@ class ProductImageGenerator:
             if root_id == parent_id
             else await asyncio.to_thread(self._image_store.get_revision_record, root_id)
         )
-        root_prompt = (root or {}).get("prompt")
+        root_prompt = root.get("prompt") if root is not None else None
         parent_model = MODELS_BY_ID.get(str(parent.get("model")))
         parent_quality = parent.get("quality")
         export_size = parent.get("export_size")
@@ -565,7 +574,7 @@ class ProductImageGenerator:
         *,
         started_at: float,
         source_filename: str | None,
-        preprocess: dict[str, Any],
+        preprocess: PreprocessReport,
         export_size: ExportSize,
         export_format: ExportFormat,
         source_image_bytes: bytes | None = None,

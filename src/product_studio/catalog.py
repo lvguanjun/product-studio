@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 ModelId = Literal[
     "gpt-image-2.5-sunburst",
@@ -12,8 +13,11 @@ ModelId = Literal[
     "gpt-image-2.6-flare",
 ]
 QualityLevel = Literal["low", "medium", "high"]
+CostSource = Literal["usage", "fallback"]
 
 DEFAULT_MODEL_ID: ModelId = "gpt-image-2.5-sunburst"
+FALLBACK_IMAGE_COST_USD = 0.04
+TOKENS_PER_MILLION = 1_000_000.0
 
 
 @dataclass(frozen=True)
@@ -119,6 +123,81 @@ def get_model_spec(model_id: str) -> ModelSpec | None:
 def get_model_pricing(model_id: str) -> ModelTokenPricing | None:
     spec = MODELS_BY_ID.get(model_id)
     return spec.pricing if spec is not None else None
+
+
+def _safe_non_negative_int(value: Any) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return max(0, parsed)
+
+
+def _extract_token_pair(
+    usage: Mapping[str, object],
+    details_key: str,
+    total_key: str,
+) -> tuple[int, int]:
+    details = usage.get(details_key)
+    if isinstance(details, Mapping) and (
+        "image_tokens" in details or "text_tokens" in details
+    ):
+        return (
+            _safe_non_negative_int(details.get("image_tokens")),
+            _safe_non_negative_int(details.get("text_tokens")),
+        )
+    return _safe_non_negative_int(usage.get(total_key)), 0
+
+
+def calculate_generation_cost(
+    model: str,
+    usage: Mapping[str, object] | None,
+) -> tuple[float, CostSource]:
+    pricing = get_model_pricing(model)
+    if pricing is None or not isinstance(usage, Mapping) or not usage:
+        return FALLBACK_IMAGE_COST_USD, "fallback"
+
+    input_image_tokens, input_text_tokens = _extract_token_pair(
+        usage, "input_tokens_details", "input_tokens"
+    )
+    output_image_tokens, output_text_tokens = _extract_token_pair(
+        usage, "output_tokens_details", "output_tokens"
+    )
+
+    total_counted = (
+        input_image_tokens
+        + input_text_tokens
+        + output_image_tokens
+        + output_text_tokens
+    )
+    if total_counted == 0:
+        return FALLBACK_IMAGE_COST_USD, "fallback"
+
+    cost_usd = (
+        input_text_tokens * pricing.input_text_per_million
+        + input_image_tokens * pricing.input_image_per_million
+        + output_text_tokens * pricing.output_text_per_million
+        + output_image_tokens * pricing.output_image_per_million
+    ) / TOKENS_PER_MILLION
+    return round(cost_usd, 6), "usage"
+
+
+def resolve_record_cost(record: Mapping[str, object]) -> tuple[float, CostSource]:
+    raw_cost = record.get("cost_usd")
+    if (
+        not isinstance(raw_cost, bool)
+        and isinstance(raw_cost, (int, float))
+        and math.isfinite(raw_cost)
+        and raw_cost >= 0
+    ):
+        source: CostSource = (
+            "fallback" if record.get("cost_source") == "fallback" else "usage"
+        )
+        return round(float(raw_cost), 6), source
+    usage = record.get("usage")
+    return calculate_generation_cost(
+        str(record.get("model") or ""), usage if isinstance(usage, Mapping) else None
+    )
 
 
 def list_public_models() -> list[ModelInfo]:

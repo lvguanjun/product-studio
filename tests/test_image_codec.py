@@ -93,9 +93,9 @@ def test_preprocess_normalizes_exif_orientation_and_flattens_transparency_to_whi
     assert decoded.format == "JPEG"
     assert decoded.mode == "RGB"
     assert decoded.size == (60, 120)
-    assert report["orig_size"] == "60x120"
-    assert report["processed_size"] == "60x120"
-    assert "透明底转白底" in report["actions"]
+    assert report.get("orig_size") == "60x120"
+    assert report.get("processed_size") == "60x120"
+    assert "透明底转白底" in report.get("actions", [])
     assert decoded.getpixel((5, 60)) == (255, 255, 255)
 
 
@@ -125,8 +125,8 @@ def test_preprocess_keeps_tall_screenshots_and_small_images_uncropped_and_unscal
     decoded_tall = Image.open(io.BytesIO(processed_tall))
     assert decoded_tall.format == "JPEG"
     assert decoded_tall.size == (600, 1800)
-    assert report_tall["processed_size"] == "600x1800"
-    assert report_tall["actions"] == ["标准 RGB 直传"]
+    assert report_tall.get("processed_size") == "600x1800"
+    assert report_tall.get("actions") == ["标准 RGB 直传"]
 
     small = Image.new("RGB", (300, 300), (80, 90, 100))
     processed_small, report_small = preprocess_source_image(
@@ -135,7 +135,7 @@ def test_preprocess_keeps_tall_screenshots_and_small_images_uncropped_and_unscal
     decoded_small = Image.open(io.BytesIO(processed_small))
     assert decoded_small.format == "JPEG"
     assert decoded_small.size == (300, 300)
-    assert report_small["processed_size"] == "300x300"
+    assert report_small.get("processed_size") == "300x300"
 
 
 def test_preprocess_caps_high_resolution_images_at_2048px_max_edge() -> None:
@@ -144,8 +144,8 @@ def test_preprocess_caps_high_resolution_images_at_2048px_max_edge() -> None:
     decoded = Image.open(io.BytesIO(processed_bytes))
     assert decoded.format == "JPEG"
     assert decoded.size == (2048, 1536)
-    assert report["orig_size"] == "4000x3000"
-    assert report["processed_size"] == "2048x1536"
+    assert report.get("orig_size") == "4000x3000"
+    assert report.get("processed_size") == "2048x1536"
 
 
 def test_preprocess_decodes_heic_primary_frame_orientation_and_converts_icc_to_srgb() -> (
@@ -172,8 +172,8 @@ def test_preprocess_decodes_heic_primary_frame_orientation_and_converts_icc_to_s
     assert decoded.format == "JPEG"
     assert decoded.mode == "RGB"
     assert decoded.size == (60, 120)
-    assert report["orig_size"] == "60x120"
-    assert report["processed_size"] == "60x120"
+    assert report.get("orig_size") == "60x120"
+    assert report.get("processed_size") == "60x120"
     assert not decoded.info.get("icc_profile")
     _assert_swapped_srgb_blue_pixel(decoded, (30, 60))
 
@@ -190,7 +190,7 @@ def test_preprocess_falls_back_cleanly_on_corrupt_icc_profile() -> None:
     decoded = Image.open(io.BytesIO(processed_bytes))
     assert decoded.format == "JPEG"
     assert decoded.size == (64, 64)
-    assert report["processed_size"] == "64x64"
+    assert report.get("processed_size") == "64x64"
 
 
 def test_render_source_preview_transcodes_heic_with_1200px_cap_exif_and_srgb() -> None:

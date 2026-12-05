@@ -10,10 +10,12 @@ from product_studio.catalog import (
     MODEL_CATALOG,
     ModelId,
     QualityLevel,
+    calculate_generation_cost,
     get_model_pricing,
     get_model_spec,
     list_public_models,
     list_public_presets,
+    resolve_record_cost,
 )
 
 
@@ -45,6 +47,74 @@ def test_catalog_models_match_literal_ids_and_define_complete_pricing() -> None:
 
     assert get_model_spec("unknown-model") is None
     assert get_model_pricing("unknown-model") is None
+
+
+def test_sunburst_uses_token_details_pricing() -> None:
+    usage = {
+        "input_tokens": 1067,
+        "input_tokens_details": {"image_tokens": 928, "text_tokens": 139},
+        "output_tokens": 439,
+        "output_tokens_details": {"image_tokens": 439, "text_tokens": 0},
+        "total_tokens": 1506,
+    }
+    cost_usd, source = calculate_generation_cost("gpt-image-2.5-sunburst", usage)
+    assert source == "usage"
+    assert cost_usd == pytest.approx(0.021289, abs=1e-6)
+
+
+def test_gpt_image_2_6_series_pricing() -> None:
+    usage = {
+        "input_tokens": 1000,
+        "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
+        "output_tokens": 600,
+        "output_tokens_details": {"image_tokens": 500, "text_tokens": 100},
+    }
+    for model_id in ("gpt-image-2.6-sunburst", "gpt-image-2.6-flare"):
+        cost_usd, source = calculate_generation_cost(model_id, usage)
+        assert source == "usage"
+        assert cost_usd == pytest.approx(0.0224, abs=1e-6)
+
+
+def test_missing_usage_or_unknown_model_falls_back_to_0_04() -> None:
+    cost_empty, src_empty = calculate_generation_cost("gpt-image-2.5-sunburst", {})
+    assert src_empty == "fallback"
+    assert cost_empty == pytest.approx(0.04, abs=1e-6)
+
+    for retired_or_unknown in (
+        "gpt-image-future-9",
+        "gpt-image-2",
+        "gpt-image-1.5",
+        "gpt-image-1-mini",
+    ):
+        cost_unknown, src_unknown = calculate_generation_cost(
+            retired_or_unknown,
+            {"input_tokens": 1000, "output_tokens": 500},
+        )
+        assert src_unknown == "fallback"
+        assert cost_unknown == pytest.approx(0.04, abs=1e-6)
+
+
+def test_every_catalog_model_calculates_usage_based_cost() -> None:
+    usage = {
+        "input_tokens": 1000,
+        "input_tokens_details": {"image_tokens": 800, "text_tokens": 200},
+        "output_tokens": 500,
+        "output_tokens_details": {"image_tokens": 500, "text_tokens": 0},
+    }
+    for spec in MODEL_CATALOG:
+        cost_usd, source = calculate_generation_cost(spec.id, usage)
+        assert source == "usage"
+        assert cost_usd > 0
+
+
+@pytest.mark.parametrize("stored_cost", [True, False])
+def test_record_cost_recomputes_boolean_costs(stored_cost: bool) -> None:
+    legacy_record = {"model": "gpt-image-2.5-sunburst", "cost_usd": stored_cost}
+    assert resolve_record_cost(legacy_record) == (0.04, "fallback")
+    assert resolve_record_cost({**legacy_record, "usage": {"output_tokens": 500}}) == (
+        0.015,
+        "usage",
+    )
 
 
 def test_public_models_include_unit_estimates_and_return_fresh_copies() -> None:

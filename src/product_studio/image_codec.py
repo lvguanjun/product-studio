@@ -3,7 +3,7 @@ from __future__ import annotations
 import io
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TypedDict
 
 import pillow_heif
 from PIL import Image, ImageChops, ImageCms, ImageOps
@@ -133,9 +133,16 @@ def _resize_and_encode_jpeg(
     return output_buffer.getvalue(), resized
 
 
-def preprocess_source_image(
-    raw_bytes: bytes,
-) -> tuple[bytes, dict[str, Any]]:
+class PreprocessReport(TypedDict, total=False):
+    """Preprocessing details, which can be incomplete on legacy revisions."""
+
+    orig_size: str
+    processed_size: str
+    actions: list[str]
+    input_kb: float
+
+
+def preprocess_source_image(raw_bytes: bytes) -> tuple[bytes, PreprocessReport]:
     image, (orig_width, orig_height), actions = _normalize_source_image(raw_bytes)
     processed_bytes, resized = _resize_and_encode_jpeg(
         image, max_edge_px=MAX_INPUT_EDGE_PX, quality=INPUT_JPEG_QUALITY
@@ -145,7 +152,7 @@ def preprocess_source_image(
     if not actions:
         actions.append("标准 RGB 直传")
 
-    report = {
+    report: PreprocessReport = {
         "orig_size": f"{orig_width}x{orig_height}",
         "processed_size": f"{image.width}x{image.height}",
         "actions": actions,

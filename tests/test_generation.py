@@ -39,7 +39,7 @@ from product_studio.generation import (
     UpstreamRequestTimeoutError,
     UpstreamTimeoutError,
 )
-from product_studio.image_codec import EncodedProductImage
+from product_studio.image_codec import EncodedProductImage, PreprocessReport
 from product_studio.settings import ExportFormat, ExportSize
 from product_studio.storage import ProductImageStore
 from product_studio.upstream_gate import UpstreamGate, UpstreamGateConfig
@@ -489,7 +489,7 @@ async def test_generator_offloads_preprocess_and_postprocess_to_worker_threads(
     real_preprocess = image_codec.preprocess_source_image
     real_postprocess = image_codec.postprocess_product_image
 
-    def tracked_preprocess(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    def tracked_preprocess(raw_bytes: bytes) -> tuple[bytes, PreprocessReport]:
         observed_threads["preprocess"] = threading.get_ident()
         return real_preprocess(raw_bytes)
 

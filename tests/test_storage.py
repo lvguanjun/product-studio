@@ -118,21 +118,22 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
     )
 
     assert meta["id"] == "a1b2c3d4e5f6"
-    assert meta["filename"] == "a1b2c3d4e5f6_hero_white.png"
-    assert meta["export_filename"] == "hero_white.png"
-    assert meta["orig_name"] == "SKU 42 / hero!.jpg"
-    assert meta["url"] == "/api/outputs/a1b2c3d4e5f6_hero_white.png"
-    assert meta["mime"] == "image/png"
-    assert meta["output_size"] == "1000x1000"
-    assert meta["source_id"] == source_id
-    assert meta["source_url"] == f"/api/sources/{source_id}.jpg"
-    assert meta["prompt"] == "保持包装\n保留  文字"
-    assert meta["cost_usd"] == pytest.approx(0.021289, abs=1e-6)
-    assert meta["cost_source"] == "usage"
-    assert meta["key_fingerprint"] == "deadbeef1234"
-    assert meta["created_at"] == 1764158400
+    filename = meta.get("filename")
+    assert filename == "a1b2c3d4e5f6_hero_white.png"
+    assert meta.get("export_filename") == "hero_white.png"
+    assert meta.get("orig_name") == "SKU 42 / hero!.jpg"
+    assert meta.get("url") == "/api/outputs/a1b2c3d4e5f6_hero_white.png"
+    assert meta.get("mime") == "image/png"
+    assert meta.get("output_size") == "1000x1000"
+    assert meta.get("source_id") == source_id
+    assert meta.get("source_url") == f"/api/sources/{source_id}.jpg"
+    assert meta.get("prompt") == "保持包装\n保留  文字"
+    assert meta.get("cost_usd") == pytest.approx(0.021289, abs=1e-6)
+    assert meta.get("cost_source") == "usage"
+    assert meta.get("key_fingerprint") == "deadbeef1234"
+    assert meta.get("created_at") == 1764158400
 
-    saved_img = store.output_dir / meta["filename"]
+    saved_img = store.output_dir / filename
     saved_json = store.output_dir / "a1b2c3d4e5f6.json"
     assert saved_img.read_bytes() == image_bytes
     assert (store.output_dir / ".sources" / f"{source_id}.jpg").read_bytes() == (
@@ -146,7 +147,7 @@ def test_product_image_store_saves_image_and_sidecar_atomically(
         "a1b2c3d4e5f6_hero_white.png",
     ]
 
-    resolved = store.resolve_product_image(meta["filename"])
+    resolved = store.resolve_product_image(filename)
     assert isinstance(resolved, ResolvedProductImage)
     assert resolved.path == saved_img.resolve()
     assert resolved.export_filename == "hero_white.png"
@@ -259,16 +260,57 @@ def test_list_history_sorts_newest_first_backfills_legacy_fields_and_skips_orpha
     items = store.list_history(limit=40)
     assert [item["id"] for item in items] == ["bbbbbbbbbbbb", "aaaaaaaaaaaa"]
 
-    assert items[0]["export_filename"] == "custom_mug_white.png"
-    assert items[0]["cost_usd"] == pytest.approx(0.03, abs=1e-6)
-    assert items[0]["cost_source"] == "usage"
+    assert items[0].get("export_filename") == "custom_mug_white.png"
+    assert items[0].get("cost_usd") == pytest.approx(0.03, abs=1e-6)
+    assert items[0].get("cost_source") == "usage"
 
-    assert items[1]["export_filename"] == "lamp_white.png"
-    assert items[1]["cost_usd"] == pytest.approx(0.021289, abs=1e-6)
-    assert items[1]["cost_source"] == "usage"
+    assert items[1].get("export_filename") == "lamp_white.png"
+    assert items[1].get("cost_usd") == pytest.approx(0.021289, abs=1e-6)
+    assert items[1].get("cost_source") == "usage"
 
     limited = store.list_history(limit=1)
     assert [item["id"] for item in limited] == ["bbbbbbbbbbbb"]
+
+
+@pytest.mark.parametrize("stored_cost", [True, False, "invalid", None])
+@pytest.mark.parametrize(
+    ("usage", "expected_cost", "expected_source"),
+    [({"output_tokens": 500}, 0.015, "usage"), ({}, 0.04, "fallback")],
+)
+def test_history_recomputes_invalid_revision_costs(
+    tmp_path: Path,
+    stored_cost: object,
+    usage: dict[str, int],
+    expected_cost: float,
+    expected_source: str,
+) -> None:
+    item_id = "aaaaaaaaaaaa"
+    filename = f"{item_id}_lamp_white.png"
+    (tmp_path / filename).write_bytes(b"lamp")
+    (tmp_path / f"{item_id}.json").write_text(
+        json.dumps(
+            {
+                "id": item_id,
+                "filename": filename,
+                "model": "gpt-image-2.5-sunburst",
+                "usage": usage,
+                "cost_usd": stored_cost,
+                "cost_source": "invalid",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    (lineage,) = ProductImageStore(tmp_path).list_history()
+    (revision,) = lineage["revisions"]
+    assert (revision.get("cost_usd"), revision.get("cost_source")) == (
+        expected_cost,
+        expected_source,
+    )
+    assert (lineage.get("cost_usd"), lineage.get("cost_source")) == (
+        expected_cost,
+        expected_source,
+    )
 
 
 def test_build_zip_export_deduplicates_export_filenames_and_rejects_traversal(

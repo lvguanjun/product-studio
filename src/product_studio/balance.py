@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import hashlib
 import json
 import math
@@ -7,21 +9,53 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal, NotRequired, TypedDict, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from product_studio.catalog import get_model_pricing
+from product_studio import catalog
 from product_studio.storage import ProductImageStore, atomic_write_json
 
-FALLBACK_IMAGE_COST_USD = 0.04
-TOKENS_PER_MILLION = 1_000_000.0
 DEFAULT_MONTHLY_BUDGET_USD = 25.0
 DEFAULT_WARN_THRESHOLD_USD = 5.0
 DEFAULT_DISABLE_THRESHOLD_USD = 1.0
 DEFAULT_BILLING_TIMEZONE = "UTC"
 
-CostSource = Literal["usage", "fallback"]
 BalanceState = Literal["ok", "warn", "disabled", "unconfigured"]
+
+
+class BalanceStatus(TypedDict):
+    configured: bool
+    key_fingerprint: str
+    billing_month: str
+    timezone: str
+    next_reset_at: str
+    monthly_budget_usd: float
+    tracked_used_usd: float
+    offset_used_usd: float
+    used_usd: float
+    remaining_usd: float
+    warn_threshold_usd: float
+    disable_threshold_usd: float
+    status: BalanceState
+    disabled: bool
+    disabled_reason: str
+    request_count: int
+    is_estimated: bool
+
+
+class LedgerEntry(TypedDict):
+    item_id: str
+    model: str
+    cost_usd: float
+    cost_source: catalog.CostSource
+    created_at: int
+
+
+class _LedgerBucket(TypedDict):
+    key_fingerprint: NotRequired[str]
+    billing_month: NotRequired[str]
+    tracked_used_usd: NotRequired[float]
+    entries: list[LedgerEntry]
 
 
 @dataclass(frozen=True)
@@ -41,14 +75,6 @@ class BillingPeriod:
     start_ts: float
     next_reset_ts: float
     next_reset_iso: str
-
-
-def _safe_non_negative_int(value: Any) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return max(0, parsed)
 
 
 def _parse_non_negative_float(raw: str | None, default: float) -> float:
@@ -117,67 +143,7 @@ def resolve_billing_period(now: datetime, timezone_name: str) -> BillingPeriod:
     )
 
 
-def _extract_token_pair(
-    usage: dict[str, Any],
-    details_key: str,
-    total_key: str,
-) -> tuple[int, int]:
-    details = usage.get(details_key)
-    if isinstance(details, dict) and (
-        "image_tokens" in details or "text_tokens" in details
-    ):
-        return (
-            _safe_non_negative_int(details.get("image_tokens")),
-            _safe_non_negative_int(details.get("text_tokens")),
-        )
-    return _safe_non_negative_int(usage.get(total_key)), 0
-
-
-def calculate_generation_cost(
-    model: str,
-    usage: dict[str, Any] | None,
-) -> tuple[float, CostSource]:
-    pricing = get_model_pricing(model)
-    if pricing is None or not isinstance(usage, dict) or not usage:
-        return FALLBACK_IMAGE_COST_USD, "fallback"
-
-    input_image_tokens, input_text_tokens = _extract_token_pair(
-        usage, "input_tokens_details", "input_tokens"
-    )
-    output_image_tokens, output_text_tokens = _extract_token_pair(
-        usage, "output_tokens_details", "output_tokens"
-    )
-
-    total_counted = (
-        input_image_tokens
-        + input_text_tokens
-        + output_image_tokens
-        + output_text_tokens
-    )
-    if total_counted == 0:
-        return FALLBACK_IMAGE_COST_USD, "fallback"
-
-    cost_usd = (
-        input_text_tokens * pricing.input_text_per_million
-        + input_image_tokens * pricing.input_image_per_million
-        + output_text_tokens * pricing.output_text_per_million
-        + output_image_tokens * pricing.output_image_per_million
-    ) / TOKENS_PER_MILLION
-    return round(cost_usd, 6), "usage"
-
-
-def resolve_record_cost(record: dict[str, Any]) -> tuple[float, CostSource]:
-    raw_cost = record.get("cost_usd")
-    if isinstance(raw_cost, (int, float)) and math.isfinite(raw_cost) and raw_cost >= 0:
-        raw_source = str(record.get("cost_source") or "usage")
-        source: CostSource = "fallback" if raw_source == "fallback" else "usage"
-        return round(float(raw_cost), 6), source
-    return calculate_generation_cost(
-        str(record.get("model") or ""), record.get("usage")
-    )
-
-
-def _sum_entries_cost(entries: list[dict[str, Any]]) -> float:
+def _sum_entries_cost(entries: list[LedgerEntry]) -> float:
     return round(sum(float(entry.get("cost_usd", 0.0)) for entry in entries), 6)
 
 
@@ -204,15 +170,13 @@ class BalanceLedger:
     def _bucket_path(self, key_fp: str, billing_month: str) -> Path:
         return self._ledger_dir / f"{key_fp}_{billing_month}.json"
 
-    def _load_or_init_bucket(
-        self, key_fp: str, period: BillingPeriod
-    ) -> dict[str, Any]:
+    def _load_or_init_bucket(self, key_fp: str, period: BillingPeriod) -> _LedgerBucket:
         bucket_path = self._bucket_path(key_fp, period.month)
         if bucket_path.exists():
             try:
                 loaded = json.loads(bucket_path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
-                    return loaded
+                    return cast(_LedgerBucket, loaded)
             except (OSError, ValueError):
                 pass
 
@@ -233,9 +197,9 @@ class BalanceLedger:
             key_fingerprint=key_fp,
             include_unfingerprinted=allow_legacy_without_fp,
         )
-        entries: list[dict[str, Any]] = []
+        entries: list[LedgerEntry] = []
         for record in period_records:
-            cost_usd, cost_source = resolve_record_cost(record)
+            cost_usd, cost_source = catalog.resolve_record_cost(record)
             entries.append(
                 {
                     "item_id": str(record["id"]),
@@ -247,7 +211,7 @@ class BalanceLedger:
             )
 
         tracked_used_usd = _sum_entries_cost(entries)
-        bucket = {
+        bucket: _LedgerBucket = {
             "key_fingerprint": key_fp,
             "billing_month": period.month,
             "tracked_used_usd": tracked_used_usd,
@@ -262,8 +226,8 @@ class BalanceLedger:
         api_key: str,
         config: BalanceConfig,
         period: BillingPeriod,
-        bucket: dict[str, Any] | None,
-    ) -> dict[str, Any]:
+        bucket: _LedgerBucket | None,
+    ) -> BalanceStatus:
         key_fp = compute_key_fingerprint(api_key)
         configured = bool(key_fp and bucket is not None)
         tracked_used = 0.0
@@ -276,7 +240,7 @@ class BalanceLedger:
         disabled_reason = "未在 .env 中检测到 API_KEY 或 OPENAI_API_KEY"
 
         if configured and bucket is not None:
-            entries = bucket.get("entries") or []
+            entries = bucket["entries"]
             request_count = len(entries)
             tracked_used = _sum_entries_cost(entries)
             offset_applies = (
@@ -323,7 +287,7 @@ class BalanceLedger:
             "is_estimated": True,
         }
 
-    def get_status(self, api_key: str) -> dict[str, Any]:
+    def get_status(self, api_key: str) -> BalanceStatus:
         with self._lock:
             config = self._config_loader()
             period = resolve_billing_period(self._now_fn(), config.timezone_name)
@@ -343,9 +307,9 @@ class BalanceLedger:
         item_id: str,
         model: str,
         cost_usd: float,
-        cost_source: str,
+        cost_source: catalog.CostSource,
         created_at: int,
-    ) -> dict[str, Any]:
+    ) -> BalanceStatus:
         with self._lock:
             config = self._config_loader()
             period = resolve_billing_period(self._now_fn(), config.timezone_name)
@@ -358,7 +322,7 @@ class BalanceLedger:
                     bucket=None,
                 )
             bucket = self._load_or_init_bucket(key_fp, period)
-            entries: list[dict[str, Any]] = bucket.setdefault("entries", [])
+            entries = bucket["entries"]
             if not any(entry.get("item_id") == item_id for entry in entries):
                 entries.append(
                     {
