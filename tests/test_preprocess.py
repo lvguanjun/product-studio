@@ -18,7 +18,7 @@ from product_studio.generation import (
     UpstreamImageEditRequest,
     UpstreamImageEditResponse,
 )
-from product_studio.image_codec import EncodedProductImage
+from product_studio.image_codec import EncodedProductImage, PreprocessReport
 from product_studio.settings import ExportFormat, ExportSize
 
 
@@ -292,7 +292,7 @@ def test_generate_and_preview_offload_image_codec_calls_to_worker_threads(
         event_loop_thread_id = threading.get_ident()
         return fake_resp
 
-    def tracked_preprocess(raw_bytes: bytes) -> tuple[bytes, dict[str, Any]]:
+    def tracked_preprocess(raw_bytes: bytes) -> tuple[bytes, PreprocessReport]:
         observed_threads["preprocess"] = threading.get_ident()
         return real_preprocess(raw_bytes)
 

@@ -7,13 +7,16 @@ import re
 import threading
 import uuid
 import zipfile
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
+
+from product_studio.catalog import CostSource, resolve_record_cost
 
 if TYPE_CHECKING:
+    from product_studio.image_codec import PreprocessReport
     from product_studio.settings import ExportFormat, ExportSize
 
 INTERNAL_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{12}_(.+)$", re.IGNORECASE)
@@ -101,6 +104,42 @@ class ResolvedProductImage:
     export_filename: str
 
 
+class ProductImageMetadata(TypedDict):
+    """Revision metadata shared by new writes and sparse legacy sidecars."""
+
+    id: str
+    root_id: str
+    parent_id: str | None
+    filename: NotRequired[str]
+    export_filename: NotRequired[str]
+    orig_name: NotRequired[str]
+    url: NotRequired[str]
+    mime: NotRequired[str]
+    size_kb: NotRequired[float]
+    output_size: NotRequired[str]
+    export_size: NotRequired[ExportSize]
+    export_format: NotRequired[ExportFormat]
+    model: NotRequired[str]
+    quality: NotRequired[str]
+    elapsed: NotRequired[float]
+    usage: NotRequired[dict[str, Any]]
+    cost_usd: NotRequired[float]
+    cost_source: NotRequired[CostSource]
+    key_fingerprint: NotRequired[str]
+    preprocess: NotRequired[PreprocessReport]
+    created_at: NotRequired[float]
+    prompt: NotRequired[str]
+    source_id: NotRequired[str | None]
+    source_url: NotRequired[str]
+    edit_instruction: NotRequired[str]
+    version: NotRequired[int]
+
+
+class HistoryLineageItem(ProductImageMetadata):
+    revision_count: int
+    revisions: list[ProductImageMetadata]
+
+
 @dataclass(frozen=True)
 class ProductImageWrite:
     item_id: str
@@ -119,9 +158,9 @@ class ProductImageWrite:
     elapsed: float
     usage: dict[str, Any]
     cost_usd: float
-    cost_source: str
+    cost_source: CostSource
     key_fingerprint: str
-    preprocess: dict[str, Any]
+    preprocess: PreprocessReport
     created_at: float
     source_id: str | None = None
     root_id: str | None = None
@@ -158,16 +197,21 @@ def _source_image_reference(source_id: str) -> tuple[str, str]:
     return filename, f"/api/sources/{filename}"
 
 
-def _normalize_revision_record(path: Path, record: dict[str, Any]) -> dict[str, Any]:
+def _normalize_revision_record(
+    path: Path, record: Mapping[str, object]
+) -> ProductImageMetadata:
     item_id = record.get("id")
     revision_id = item_id if isinstance(item_id, str) and item_id else path.stem
     root_id = record.get("root_id")
-    return {
-        **record,
-        "id": revision_id,
-        "root_id": root_id if isinstance(root_id, str) and root_id else revision_id,
-        "parent_id": record.get("parent_id"),
-    }
+    return cast(
+        ProductImageMetadata,
+        {
+            **record,
+            "id": revision_id,
+            "root_id": root_id if isinstance(root_id, str) and root_id else revision_id,
+            "parent_id": record.get("parent_id"),
+        },
+    )
 
 
 class ProductImageStore:
@@ -178,11 +222,11 @@ class ProductImageStore:
     def output_dir(self) -> Path:
         return self._output_dir
 
-    def save_product_image(self, write: ProductImageWrite) -> dict[str, Any]:
+    def save_product_image(self, write: ProductImageWrite) -> ProductImageMetadata:
         safe_stem = _sanitize_source_stem(write.source_filename)
         saved_name = f"{write.item_id}_{safe_stem}_white.{write.ext}"
         export_name = f"{safe_stem}_white.{write.ext}"
-        meta: dict[str, Any] = {
+        meta: ProductImageMetadata = {
             "id": write.item_id,
             "root_id": write.root_id or write.item_id,
             "parent_id": write.parent_id,
@@ -238,7 +282,7 @@ class ProductImageStore:
             raise
         return meta
 
-    def get_revision_record(self, item_id: str) -> dict[str, Any] | None:
+    def get_revision_record(self, item_id: str) -> ProductImageMetadata | None:
         if not item_id:
             return None
         if REVISION_ID_RE.fullmatch(item_id):
@@ -323,13 +367,11 @@ class ProductImageStore:
             if record is not None:
                 yield meta_file, record
 
-    def list_history(self, limit: int = 40) -> list[dict[str, Any]]:
+    def list_history(self, limit: int = 40) -> list[HistoryLineageItem]:
         if limit <= 0:
             return []
 
-        from product_studio.balance import resolve_record_cost
-
-        lineages: dict[str, list[dict[str, Any]]] = {}
+        lineages: dict[str, list[ProductImageMetadata]] = {}
         for path, sidecar in self._iter_sidecar_records():
             record = _normalize_revision_record(path, sidecar)
             raw_filename = record.get("filename")
@@ -338,15 +380,14 @@ class ProductImageStore:
             resolved_img = self.resolve_product_image(raw_filename)
             if resolved_img is None:
                 continue
-            if "cost_usd" not in record:
-                cost_usd, cost_source = resolve_record_cost(record)
-                record["cost_usd"] = cost_usd
-                record["cost_source"] = cost_source
+            cost_usd, cost_source = resolve_record_cost(record)
+            record["cost_usd"] = cost_usd
+            record["cost_source"] = cost_source
             if not record.get("export_filename"):
                 record["export_filename"] = resolved_img.export_filename
             lineages.setdefault(record["root_id"], []).append(record)
 
-        def revision_order(record: dict[str, Any]) -> tuple[float, str]:
+        def revision_order(record: ProductImageMetadata) -> tuple[float, str]:
             created_at = record.get("created_at")
             return (
                 created_at if isinstance(created_at, (int, float)) else 0,
@@ -361,7 +402,7 @@ class ProductImageStore:
             reverse=True,
         )
 
-        history: list[dict[str, Any]] = []
+        history: list[HistoryLineageItem] = []
         for revisions in ordered[:limit]:
             for version, record in enumerate(revisions, start=1):
                 record["version"] = version
@@ -369,7 +410,7 @@ class ProductImageStore:
                     record["export_size"] = infer_export_size(record.get("output_size"))
                 if not record.get("export_format"):
                     record["export_format"] = infer_export_format(
-                        record["filename"], record.get("mime")
+                        record.get("filename", ""), record.get("mime")
                     )
                 record.pop("source_url", None)
                 source_id = record.get("source_id")
