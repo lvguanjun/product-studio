@@ -52,6 +52,25 @@ def derive_export_filename(stored_filename: str) -> str:
     return safe_name
 
 
+def infer_export_format(filename: str, mime_type: str | None) -> ExportFormat:
+    extension = Path(filename).suffix.lower()
+    if extension == ".png":
+        return "png"
+    if extension in {".jpg", ".jpeg"}:
+        return "jpg"
+    if extension == ".webp":
+        return "webp"
+    if mime_type == "image/jpeg":
+        return "jpg"
+    if mime_type == "image/webp":
+        return "webp"
+    return "png"
+
+
+def infer_export_size(output_size: str | None) -> ExportSize:
+    return output_size if output_size in ("1000x1000", "800x800") else "native"
+
+
 def allocate_unique_export_filename(
     desired_name: str,
     used_lower_names: set[str],
@@ -304,8 +323,14 @@ class ProductImageStore:
                 record["cost_source"] = cost_source
             if not record.get("export_filename"):
                 record["export_filename"] = resolved_img.export_filename
-            record["id"] = record.get("id") or path.stem
-            record["root_id"] = record.get("root_id") or record["id"]
+            item_id = record.get("id")
+            root_id = record.get("root_id")
+            record["id"] = (
+                item_id if isinstance(item_id, str) and item_id else path.stem
+            )
+            record["root_id"] = (
+                root_id if isinstance(root_id, str) and root_id else record["id"]
+            )
             record.setdefault("parent_id", None)
             lineages.setdefault(record["root_id"], []).append(record)
 
@@ -328,6 +353,12 @@ class ProductImageStore:
         for revisions in ordered[:limit]:
             for version, record in enumerate(revisions, start=1):
                 record["version"] = version
+                if not record.get("export_size"):
+                    record["export_size"] = infer_export_size(record.get("output_size"))
+                if not record.get("export_format"):
+                    record["export_format"] = infer_export_format(
+                        record["filename"], record.get("mime")
+                    )
                 record.pop("source_url", None)
                 source_id = record.get("source_id")
                 if isinstance(source_id, str):

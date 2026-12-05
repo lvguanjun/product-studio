@@ -70,6 +70,7 @@ def test_generation_retains_private_raw_png_and_export_settings(
     root = _generate(client, api_env, export_size="800x800", export_format="webp")
 
     stored = json.loads((tmp_path / f"{root['id']}.json").read_text())
+    assert isinstance(root["created_at"], int)
     assert stored["root_id"] == root["id"]
     assert stored["parent_id"] is None
     assert stored["export_size"] == "800x800"
@@ -343,8 +344,8 @@ def test_history_limits_complete_lineages_by_latest_revision_activity(
         metadata = json.loads(path.read_text(encoding="utf-8"))
         metadata["created_at"] = created_at
         if revision is legacy:
-            del metadata["root_id"]
-            del metadata["parent_id"]
+            for key in ("root_id", "parent_id", "export_size", "export_format"):
+                del metadata[key]
         path.write_text(json.dumps(metadata), encoding="utf-8")
     (tmp_path / ".sources" / f"{root['source_id']}.jpg").unlink()
 
@@ -376,6 +377,8 @@ def test_history_limits_complete_lineages_by_latest_revision_activity(
         assert older["revision_count"] == 1
         assert older["revisions"][0]["version"] == 1
         assert older["revisions"][0]["parent_id"] is None
+        assert older["revisions"][0]["export_size"] == "native"
+        assert older["revisions"][0]["export_format"] == "png"
     for limit in (0, 201):
         assert (
             client.get(f"/api/history?limit={limit}", headers=api_env).status_code

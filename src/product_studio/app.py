@@ -264,7 +264,9 @@ async def generate_image(
         )
     except GenerationError as exc:
         return generation_error_response(exc)
-    return JSONResponse(outcome.to_response_payload())
+    payload = outcome.to_response_payload()
+    payload["created_at"] = int(payload["created_at"])
+    return JSONResponse(payload)
 
 
 def generation_error_response(exc: GenerationError) -> JSONResponse:

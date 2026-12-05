@@ -24,7 +24,12 @@ from product_studio.image_codec import (
     preprocess_source_image,
 )
 from product_studio.settings import ExportFormat, ExportSize
-from product_studio.storage import ProductImageStore, ProductImageWrite
+from product_studio.storage import (
+    ProductImageStore,
+    ProductImageWrite,
+    infer_export_format,
+    infer_export_size,
+)
 from product_studio.upstream_gate import (
     GateQueueTimeoutError,
     UpstreamGate,
@@ -363,21 +368,6 @@ def assemble_refinement_prompt(
     return f"{prompt}\n{root_prompt}" if root_prompt else prompt
 
 
-def _legacy_export_format(filename: str, mime_type: str | None) -> ExportFormat:
-    extension = Path(filename).suffix.lower()
-    if extension == ".png":
-        return "png"
-    if extension in {".jpg", ".jpeg"}:
-        return "jpg"
-    if extension == ".webp":
-        return "webp"
-    if mime_type == "image/jpeg":
-        return "jpg"
-    if mime_type == "image/webp":
-        return "webp"
-    return "png"
-
-
 def _read_edit_image(path: Path | None, mime_type: str) -> UpstreamEditImage | None:
     if path is not None:
         try:
@@ -461,9 +451,7 @@ class ProductImageGenerator:
             )
         config = self._configured_gateway()
 
-        stored_format = _legacy_export_format(
-            product.stored_filename, parent.get("mime")
-        )
+        stored_format = infer_export_format(product.stored_filename, parent.get("mime"))
         parent_image = await asyncio.to_thread(
             _read_edit_image,
             self._image_store.resolve_raw_image(parent_id),
@@ -498,10 +486,7 @@ class ProductImageGenerator:
         parent_quality = parent.get("quality")
         export_size = parent.get("export_size")
         if export_size not in ("1000x1000", "800x800", "native"):
-            output_size = parent.get("output_size")
-            export_size = (
-                output_size if output_size in ("1000x1000", "800x800") else "native"
-            )
+            export_size = infer_export_size(parent.get("output_size"))
         export_format = parent.get("export_format")
         if export_format not in ("png", "jpg", "webp"):
             export_format = stored_format

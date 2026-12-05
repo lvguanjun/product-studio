@@ -594,6 +594,7 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       });
       const pending = [];
       const zipRequests = [];
+      const historyRefreshes = [];
       let historyReads = 0;
       window.__testFetchOverride = (url, options) => {
         if (url === "/api/generate") {
@@ -602,7 +603,7 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
         }
         if (url.startsWith("/api/history")) {
           historyReads++;
-          if (historyReads > 1) return new Promise(() => {});
+          if (historyReads > 1) return new Promise((resolve) => historyRefreshes.push(resolve));
           return Response.json({ items: [lineage("mug.gif", root, prior), lineage("legacy.jpg", legacy)] });
         }
         if (url === "/api/refine") return new Promise((resolve) => {
@@ -645,6 +646,7 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       byId("tabBatch").click();
       document.querySelector("#cardGrid [data-compare-entry='refine']").click();
       const sharedGuard = submit.disabled && !byId("refinementStatus").hidden;
+      const revisionZipHiddenInBatch = byId("modalRevisionZipBtn").getBoundingClientRect().width === 0;
       byId("closeModalBtn").click();
       byId("tabHistory").click();
       open("mug.gif");
@@ -660,12 +662,25 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       await waitFor(() => activeVersion() === "v3" && cards()[0].textContent.includes("3 版"));
       const download = byId("modalDownloadLink");
       const cleanDownload = download.href === fresh.url && download.download === "product_white.png";
+      await waitFor(() => historyRefreshes.length === 2);
+      const external = { ...product("mug-external", root.id, prior.id), created_at: prior.created_at + 0.5 };
+      const legacyLatest = { ...legacy, created_at: fresh.created_at + 0.5 };
+      historyRefreshes[1](Response.json({
+        items: [lineage("legacy.jpg", legacyLatest), lineage("mug.gif", root, prior, external, fresh)],
+      }));
+      await waitFor(() => cards()[1].textContent.includes("4 版"));
+      const refreshKeepsSelection = activeVersion() === "v4" && download.href === fresh.url;
+      const navigationUpdated = !byId("modalPrevBtn").disabled && byId("modalNextBtn").disabled;
+      strip.querySelector("button").click();
+      byId("modalRevisionZipBtn").click();
+      await waitFor(() => zipRequests.length === 1);
       const overflows = [document.documentElement, byId("historyGrid"),
-        document.querySelector("#compareModal .modal-body"), form, strip]
+        document.querySelector("#compareModal .modal-body"),
+        document.querySelector("#compareModal .modal-foot-row"), form, strip]
         .filter((element) => element.scrollWidth > element.clientWidth + 1)
         .map((element) => element.id || element.className);
       byId("closeModalBtn").click();
-      const focusRestored = document.activeElement.closest(".history-card") === cards()[0];
+      const focusRestored = document.activeElement.closest(".history-card") === cards()[1];
       open("legacy.jpg");
       const legacyNotice = !byId("refinementSourceNotice").hidden &&
         byId("refinementSourceNotice").textContent.includes("仅参考当前成品图");
@@ -683,16 +698,18 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
       const navigationTracksReordering = byId("modalResultImg").src === fresh.url;
       byId("closeModalBtn").click();
       byId("historyZipBtn").click();
-      await waitFor(() => zipRequests.length === 1);
+      await waitFor(() => zipRequests.length === 2);
       byId("tabBatch").click();
       const batchDownloads = Array.from(document.querySelectorAll("#cardGrid a[download]"),
         (link) => [link.href.split("#").at(-1), link.download]);
       const batchZip = [byId("mobileBatchExportBtn"), byId("batchExportBtn")]
         .find((button) => button.getBoundingClientRect().width > 0);
       batchZip.click();
-      await waitFor(() => zipRequests.length === 2);
+      await waitFor(() => zipRequests.length === 3);
       return { initialBadgeVisible, startsAtLatest, sourceByDefault, comparesParent, switchesBackToSource,
-        sharedGuard, preservesDraft, cleanDownload, overflows, focusRestored, legacyNotice, legacySingleImage,
+        sharedGuard, revisionZipHiddenInBatch, preservesDraft, cleanDownload, refreshKeepsSelection,
+        navigationUpdated, overflows,
+        focusRestored, legacyNotice, legacySingleImage,
         legacyDefaultsToParent, navigationTracksReordering, batchDownloads, zipRequests,
         parents: pending.map(({ request }) => request.parent_id),
       };
@@ -708,8 +725,11 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
         "comparesParent": True,
         "switchesBackToSource": True,
         "sharedGuard": True,
+        "revisionZipHiddenInBatch": True,
         "preservesDraft": True,
         "cleanDownload": True,
+        "refreshKeepsSelection": True,
+        "navigationUpdated": True,
         "overflows": [],
         "focusRestored": True,
         "legacyNotice": True,
@@ -721,6 +741,7 @@ def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
             ["box.gif", "product_white.png"],
         ],
         "zipRequests": [
+            ["mug.gif_product_white.png"],
             ["legacy-edit_product_white.png", "mug-new_product_white.png"],
             ["mug-new_product_white.png", "box.gif_product_white.png"],
         ],

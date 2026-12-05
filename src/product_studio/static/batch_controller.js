@@ -436,6 +436,29 @@
       (left.id > right.id ? 1 : left.id < right.id ? -1 : 0);
   }
 
+  function mergeRevisions(existing, incoming) {
+    const byId = new Map([...existing, ...incoming].map((revision) => [revision.id, revision]));
+    const revisions = [...byId.values()];
+    return revisions.every((revision) => Number.isFinite(revision.created_at))
+      ? revisions.sort(compareRevisionOrder)
+      : revisions;
+  }
+
+  function mergeHistoryRevision(history, revision) {
+    const rootId = revisionRootId(revision);
+    const group = history.find((entry) => revisionRootId(entry) === rootId);
+    if (!group) return history;
+    const revisions = mergeRevisions(group.revisions ?? [group], [revision]);
+    const updated = {
+      ...revisions.at(-1),
+      orig_name: group.orig_name,
+      revision_count: revisions.length,
+      revisions,
+    };
+    return history.map((entry) => entry === group ? updated : entry)
+      .sort((left, right) => compareRevisionOrder(right, left));
+  }
+
   function allocateUniqueExportFilename(desiredName, usedLowerNames) {
     const safeName = basenameOf(desiredName) || "product_white.png";
     const lower = safeName.toLowerCase();
@@ -883,15 +906,8 @@
       if (!rootId) return;
       for (const item of getCompletedItems()) {
         if (revisionRootId(item.result) !== rootId) continue;
-        const revisions = new Map(item.revisions.map((entry) => [entry.id, entry]));
-        for (const entry of historyRevisions) {
-          if (revisionRootId(entry) === rootId) revisions.set(entry.id, entry);
-        }
-        revisions.set(revision.id, revision);
-        item.revisions = [...revisions.values()];
-        if (item.revisions.every((entry) => Number.isFinite(entry.created_at))) {
-          item.revisions.sort(compareRevisionOrder);
-        }
+        const matching = historyRevisions.filter((entry) => revisionRootId(entry) === rootId);
+        item.revisions = mergeRevisions(item.revisions, [...matching, revision]);
         selectRevision(item.uid, revision.id);
       }
     }
@@ -1501,7 +1517,7 @@
   return {
     createBatchController,
     revisionRootId,
-    compareRevisionOrder,
+    mergeHistoryRevision,
     resolvePrimaryExportMode,
     computeToolbarState,
     isPromptModified,

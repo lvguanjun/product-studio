@@ -1425,15 +1425,17 @@ function renderRefinementStatus() {
   status.classList.toggle("error-msg", Boolean(refineError));
 }
 
-function renderCompareRefinement() {
-  const { productImage, revisions, onSelectRevision, parent, rootId } = activeCompareView;
+function renderCompareRevisions() {
+  const { productImage, revisions, onSelectRevision, parent } = activeCompareView;
   const row = document.getElementById("compareRevisions");
   const strip = document.getElementById("compareRevisionStrip");
+  const focusedId = strip.contains(document.activeElement) ? document.activeElement.dataset.revisionId : null;
   row.hidden = !revisions.length;
   strip.replaceChildren(...revisions.map((revision, index) => {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "seg-btn";
+    button.dataset.revisionId = revision.id;
     button.textContent = `v${index + 1}`;
     const selected = revision.id === productImage.id;
     button.setAttribute("aria-pressed", String(selected));
@@ -1441,12 +1443,22 @@ function renderCompareRefinement() {
     button.disabled = !onSelectRevision;
     button.addEventListener("click", () => {
       onSelectRevision(revision.id);
-      strip.children[index]?.focus({ preventScroll: true });
+      focusCompareRevision(strip, revision.id);
     });
     return button;
   }));
   document.getElementById("compareRevisionOrigin").textContent =
     parent ? `基于 v${revisions.indexOf(parent) + 1} 微调` : "";
+  if (focusedId) focusCompareRevision(strip, focusedId);
+}
+
+function focusCompareRevision(strip, revisionId) {
+  const button = strip.querySelector(`[data-revision-id="${CSS.escape(revisionId)}"]`);
+  (button ?? strip.querySelector("[aria-pressed='true']"))?.focus({ preventScroll: true });
+}
+
+function renderCompareRefinement() {
+  const { productImage, onSelectRevision, rootId } = activeCompareView;
   const form = document.getElementById("compareRefinementForm");
   form.hidden = !onSelectRevision;
   if (form.hidden) return;
@@ -1481,11 +1493,14 @@ function renderCompareModal({
   );
   renderCompareReference(!sourceUrl && parent ? "parent" : "source");
   renderComparePrompt(productImage);
+  renderCompareRevisions();
   renderCompareRefinement();
 
   const dl = document.getElementById("modalDownloadLink");
   dl.href = productImage.url;
   dl.download = BatchController.deriveExportFilename(productImage);
+  document.getElementById("modalRevisionZipBtn").hidden =
+    activeCompareMode !== "history" || !productImage.filename;
   updateCompareNavigation(index, count);
 }
 
@@ -1580,8 +1595,12 @@ function renderCompareModalForHistory(item, revisionId = item.id) {
     productImage,
     sourceUrl: productImage.source_url,
     revisions,
-    onSelectRevision: (nextId) => renderCompareModalForHistory(item, nextId),
+    onSelectRevision: (nextId) => renderCompareModalForHistory(findHistoryLineage(rootId) ?? item, nextId),
   });
+}
+
+function findHistoryLineage(rootId) {
+  return historyItems.find((entry) => BatchController.revisionRootId(entry) === rootId);
 }
 
 function findHistoryCompareEntry(rootId, compareEntry) {
@@ -1676,6 +1695,7 @@ async function loadHistory({ background = false } = {}) {
     if (loadId !== historyLoadId) return;
     historyItems = data.items || [];
     renderHistoryGrid();
+    refreshHistoryCompare();
   } catch {
     if (loadId !== historyLoadId || background || historyItems.length) return;
     grid.innerHTML = `
@@ -1688,26 +1708,29 @@ async function loadHistory({ background = false } = {}) {
 }
 
 function updateHistoryRevision(rootId, revision) {
-  const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === rootId);
-  if (index < 0) return;
-  const group = historyItems[index];
-  const revisions = [...(group.revisions ?? [group]).filter((entry) => entry.id !== revision.id), revision];
-  revisions.sort(BatchController.compareRevisionOrder);
-  const updated = {
-    ...revisions.at(-1),
-    orig_name: group.orig_name,
-    revision_count: revisions.length,
-    revisions,
-  };
-  historyItems[index] = updated;
-  historyItems.sort((left, right) => BatchController.compareRevisionOrder(right, left));
+  const updated = BatchController.mergeHistoryRevision(historyItems, revision);
+  if (updated === historyItems) return;
+  historyItems = updated;
   renderHistoryGrid();
-  if (activeCompareMode !== "history" || activeCompareUid === null) return;
-  if (activeCompareUid === rootId) {
-    renderCompareModalForHistory(updated, revision.id);
+  if (activeCompareMode === "history" && activeCompareUid === rootId) {
+    renderCompareModalForHistory(findHistoryLineage(rootId), revision.id);
   } else {
-    const current = historyItems.find((item) => BatchController.revisionRootId(item) === activeCompareUid);
-    if (current) updateCompareNavigation(historyItems.indexOf(current), historyItems.length);
+    refreshHistoryCompare();
+  }
+}
+
+function refreshHistoryCompare() {
+  if (activeCompareMode !== "history" || !activeCompareView) return;
+  const group = findHistoryLineage(activeCompareUid);
+  updateCompareNavigation(historyItems.indexOf(group), historyItems.length);
+  if (!group) return;
+  const revisions = group.revisions ?? [group];
+  const previous = activeCompareView.revisions;
+  activeCompareView.revisions = revisions;
+  activeCompareView.parent = revisions.find((entry) => entry.id === activeCompareView.productImage.parent_id);
+  if (previous.length !== revisions.length || revisions.some((entry, index) => entry.id !== previous[index].id)) {
+    renderCompareRevisions();
+    renderCompareReference(activeCompareView.reference);
   }
 }
 
@@ -1796,6 +1819,10 @@ function bindStudioEvents() {
   });
   document.getElementById("compareParentReference").addEventListener("click", () => {
     renderCompareReference("parent");
+  });
+  document.getElementById("modalRevisionZipBtn").addEventListener("click", (event) => {
+    const filename = activeCompareView?.productImage.filename;
+    if (filename) void downloadZipByNames([filename], event.currentTarget);
   });
   document.getElementById("compareRefinementForm").addEventListener("submit", (event) => {
     event.preventDefault();

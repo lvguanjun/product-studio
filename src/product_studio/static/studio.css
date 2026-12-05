@@ -1847,7 +1847,8 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
   gap: 8px;
 }
 
-.modal-nav-group button[hidden] {
+.modal-nav-group button[hidden],
+.modal-download-group button[hidden] {
   display: none !important;
 }
 
