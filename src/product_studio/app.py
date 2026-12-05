@@ -16,6 +16,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Query,
     Request,
     Response,
     UploadFile,
@@ -314,9 +315,10 @@ async def get_output_file(
 @router.get("/api/history")
 async def list_history(
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
-    limit: int = 40,
+    limit: Annotated[int, Query(ge=1, le=200)] = 40,
 ) -> JSONResponse:
-    return JSONResponse({"items": image_store.list_history(limit=limit)})
+    items = await asyncio.to_thread(image_store.list_history, limit)
+    return JSONResponse({"items": items})
 
 
 @router.get("/api/sources/{filename}")

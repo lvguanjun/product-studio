@@ -318,7 +318,7 @@ class _ChargedGenerationOutcome:
     usage: dict[str, Any]
     cost_usd: float
     cost_source: str
-    created_at: int
+    created_at: float
     balance: dict[str, Any]
 
 
@@ -591,14 +591,14 @@ class ProductImageGenerator:
             cost_usd_val, cost_source_val = calculate_generation_cost(
                 request.model, usage_payload
             )
-            recorded_at = int(time.time())
+            recorded_at = time.time()
             balance_after_charge = self._ledger.record_charge(
                 request.api_key,
                 item_id=item_id,
                 model=request.model,
                 cost_usd=cost_usd_val,
                 cost_source=cost_source_val,
-                created_at=recorded_at,
+                created_at=int(recorded_at),
             )
             charged_outcome = _ChargedGenerationOutcome(
                 b64_image=b64_image,

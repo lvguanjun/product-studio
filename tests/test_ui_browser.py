@@ -273,11 +273,12 @@ BATCH_REFINEMENT_PROBE = r"""
       const gif = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
       const pixel = `data:image/gif;base64,${gif}`;
       const prompt = "Full prompt\nexact  spacing <b>badge</b>";
+      let createdAt = 0;
       const product = (id, root_id = id, parent_id = null, edit_instruction = null) => ({
         id, root_id, parent_id, edit_instruction, prompt, url: `${pixel}#${id}`,
         source_url: `${pixel}#source`, model: "gpt-image-2.6-sunburst", quality: "high",
         filename: `${id}_product_white.png`, export_filename: "product_white.png",
-        created_at: 1, output_size: "1000x1000",
+        created_at: ++createdAt, output_size: "1000x1000",
       });
       const waitFor = async (predicate) => {
         for (let attempt = 0; attempt < 150; attempt++) {
@@ -565,6 +566,166 @@ def test_batch_refinements_run_in_background_with_retry_and_no_overflow(
     ]
     assert result["overflows"] == []
     assert result["formControlsVisible"]
+
+
+@pytest.mark.browser
+@pytest.mark.node
+@pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
+def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
+    tmp_path: Path, mobile: bool
+) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-history-revisions",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const root = product("mug.gif");
+      const prior = product("mug-edit", root.id, root.id, "Restore badge");
+      const legacy = { ...product("legacy"), root_id: "legacy", source_url: undefined };
+      const lineage = (orig_name, ...revisions) => ({
+        ...revisions.at(-1), orig_name, revision_count: revisions.length,
+        revisions: revisions.map((entry, index) => ({ ...entry, version: index + 1 })),
+      });
+      const pending = [];
+      const zipRequests = [];
+      let historyReads = 0;
+      window.__testFetchOverride = (url, options) => {
+        if (url === "/api/generate") {
+          const file = options.body.get("file");
+          return Response.json(file.name === root.id ? root : product(file.name));
+        }
+        if (url.startsWith("/api/history")) {
+          historyReads++;
+          if (historyReads > 1) return new Promise(() => {});
+          return Response.json({ items: [lineage("mug.gif", root, prior), lineage("legacy.jpg", legacy)] });
+        }
+        if (url === "/api/refine") return new Promise((resolve) => {
+          pending.push({ request: JSON.parse(options.body), resolve });
+        });
+        if (url === "/api/download-zip") {
+          zipRequests.push(JSON.parse(options.body).filenames);
+          return new Response("zip");
+        }
+        return null;
+      };
+      await addBatch("mug.gif", "box.gif");
+      byId("tabHistory").click();
+      const cards = () => Array.from(byId("historyGrid").querySelectorAll(".history-card"));
+      const open = (name) => {
+        const entry = cards().find((card) => card.textContent.includes(name)).querySelector(".img-pane-trigger");
+        entry.focus();
+        entry.click();
+      };
+      await waitFor(() => cards().length === 2);
+      const badge = cards()[0].querySelector(".badge-running");
+      const initialBadgeVisible = badge?.textContent === "2 版" && badge.getBoundingClientRect().width > 0;
+      open("mug.gif");
+      const strip = byId("compareRevisionStrip");
+      const activeVersion = () => strip.querySelector('[aria-pressed="true"]')?.textContent;
+      const startsAtLatest = activeVersion() === "v2" && byId("modalResultImg").src === prior.url;
+      const sourceByDefault = byId("modalOrigImg").src === root.source_url;
+      byId("compareParentReference").click();
+      const comparesParent = byId("modalOrigImg").src === root.url;
+      byId("compareSourceReference").click();
+      const switchesBackToSource = byId("modalOrigImg").src === root.source_url;
+      strip.querySelector("button").click();
+      const form = byId("compareRefinementForm");
+      const instruction = byId("refinementInstruction");
+      const submit = byId("submitRefinement");
+      instruction.value = "Keep box";
+      form.requestSubmit();
+      await waitFor(() => pending.length === 1);
+      byId("closeModalBtn").click();
+      byId("tabBatch").click();
+      document.querySelector("#cardGrid [data-compare-entry='refine']").click();
+      const sharedGuard = submit.disabled && !byId("refinementStatus").hidden;
+      byId("closeModalBtn").click();
+      byId("tabHistory").click();
+      open("mug.gif");
+      const requestFailed = () => Response.json({ detail: "Try again" }, { status: 500 });
+      pending[0].resolve(requestFailed());
+      await waitFor(() => !submit.disabled);
+      const preservesDraft = instruction.value === "Keep box" && activeVersion() === "v2";
+      strip.querySelector("button").click();
+      form.requestSubmit();
+      await waitFor(() => pending.length === 2);
+      const fresh = product("mug-new", root.id, root.id, "Keep box");
+      pending[1].resolve(Response.json(fresh));
+      await waitFor(() => activeVersion() === "v3" && cards()[0].textContent.includes("3 版"));
+      const download = byId("modalDownloadLink");
+      const cleanDownload = download.href === fresh.url && download.download === "product_white.png";
+      const overflows = [document.documentElement, byId("historyGrid"),
+        document.querySelector("#compareModal .modal-body"), form, strip]
+        .filter((element) => element.scrollWidth > element.clientWidth + 1)
+        .map((element) => element.id || element.className);
+      byId("closeModalBtn").click();
+      const focusRestored = document.activeElement.closest(".history-card") === cards()[0];
+      open("legacy.jpg");
+      const legacyNotice = !byId("refinementSourceNotice").hidden &&
+        byId("refinementSourceNotice").textContent.includes("仅参考当前成品图");
+      const legacySingleImage = byId("compareSlider").hidden &&
+        byId("compareReference").hidden && byId("compareSourceReference").disabled;
+      instruction.value = "Soften shadow";
+      form.requestSubmit();
+      await waitFor(() => pending.length === 3);
+      const legacyEdit = { ...product("legacy-edit", legacy.id, legacy.id), source_url: undefined };
+      pending[2].resolve(Response.json(legacyEdit));
+      await waitFor(() => activeVersion() === "v2");
+      const legacyDefaultsToParent = byId("modalOrigImg").src === legacy.url &&
+        byId("compareSourceReference").disabled;
+      byId("modalNextBtn").click();
+      const navigationTracksReordering = byId("modalResultImg").src === fresh.url;
+      byId("closeModalBtn").click();
+      byId("historyZipBtn").click();
+      await waitFor(() => zipRequests.length === 1);
+      byId("tabBatch").click();
+      const batchDownloads = Array.from(document.querySelectorAll("#cardGrid a[download]"),
+        (link) => [link.href.split("#").at(-1), link.download]);
+      const batchZip = [byId("mobileBatchExportBtn"), byId("batchExportBtn")]
+        .find((button) => button.getBoundingClientRect().width > 0);
+      batchZip.click();
+      await waitFor(() => zipRequests.length === 2);
+      return { initialBadgeVisible, startsAtLatest, sourceByDefault, comparesParent, switchesBackToSource,
+        sharedGuard, preservesDraft, cleanDownload, overflows, focusRestored, legacyNotice, legacySingleImage,
+        legacyDefaultsToParent, navigationTracksReordering, batchDownloads, zipRequests,
+        parents: pending.map(({ request }) => request.parent_id),
+      };
+        """,
+        width=360 if mobile else 1280,
+        height=740 if mobile else 900,
+        mobile=mobile,
+    )
+    assert result == {
+        "initialBadgeVisible": True,
+        "startsAtLatest": True,
+        "sourceByDefault": True,
+        "comparesParent": True,
+        "switchesBackToSource": True,
+        "sharedGuard": True,
+        "preservesDraft": True,
+        "cleanDownload": True,
+        "overflows": [],
+        "focusRestored": True,
+        "legacyNotice": True,
+        "legacySingleImage": True,
+        "legacyDefaultsToParent": True,
+        "navigationTracksReordering": True,
+        "batchDownloads": [
+            ["mug-new", "product_white.png"],
+            ["box.gif", "product_white.png"],
+        ],
+        "zipRequests": [
+            ["legacy-edit_product_white.png", "mug-new_product_white.png"],
+            ["mug-new_product_white.png", "box.gif_product_white.png"],
+        ],
+        "parents": ["mug.gif", "mug.gif", "legacy"],
+    }
 
 
 @pytest.mark.browser
@@ -982,9 +1143,9 @@ def test_history_compares_retained_source_and_discloses_exact_submitted_prompt(
       const base = { url: productUrl, output_size: "1000x1000", created_at: 1 };
       window.__testFetchOverride = async (url) => url.startsWith("/api/history")
         ? Response.json({ items: [
-            { ...base, orig_name: "手机.heic", source_url: sourceUrl, prompt },
-            { ...base, orig_name: "源图已删除.png", prompt: "保留标签" },
-            { ...base, orig_name: "旧记录.jpg" },
+            { ...base, id: "retained", orig_name: "手机.heic", source_url: sourceUrl, prompt },
+            { ...base, id: "deleted", orig_name: "源图已删除.png", prompt: "保留标签" },
+            { ...base, id: "legacy", orig_name: "旧记录.jpg" },
           ] })
         : null;
       let copied;

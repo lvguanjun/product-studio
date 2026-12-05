@@ -318,14 +318,69 @@ def test_refinement_branches_and_submits_only_the_current_edit_instruction(
     with zipfile.ZipFile(io.BytesIO(archive.content)) as zipped:
         assert zipped.namelist() == ["Widget_Box_white.jpg"]
         assert zipped.read("Widget_Box_white.jpg") == exported.content
-    history = client.get("/api/history", headers=api_env).json()["items"]
-    assert {item["id"] for item in history} == {
+
+
+def test_history_limits_complete_lineages_by_latest_revision_activity(
+    make_client: ClientFactory,
+    api_env: dict[str, str],
+    fake_upstream_transport: FakeUpstreamTransport,
+    tmp_path: Path,
+) -> None:
+    fake_upstream_transport.set_image_response(_cropped_product_png())
+    client = make_client()
+    root = _generate(client, api_env, export_size="native")
+    legacy = _generate(client, api_env, export_size="native")
+    first_edit = _refine(client, api_env, root["id"], "Restore badge.")
+    second_edit = _refine(client, api_env, root["id"], "Soften shadow.")
+    same_time_edits = sorted((first_edit, second_edit), key=lambda entry: entry["id"])
+    for revision, created_at in (
+        (root, 10),
+        (legacy, 20),
+        (first_edit, 30),
+        (second_edit, 30),
+    ):
+        path = tmp_path / f"{revision['id']}.json"
+        metadata = json.loads(path.read_text(encoding="utf-8"))
+        metadata["created_at"] = created_at
+        if revision is legacy:
+            del metadata["root_id"]
+            del metadata["parent_id"]
+        path.write_text(json.dumps(metadata), encoding="utf-8")
+    (tmp_path / ".sources" / f"{root['source_id']}.jpg").unlink()
+
+    response = client.get("/api/history?limit=1", headers=api_env)
+
+    assert response.status_code == 200
+    (group,) = response.json()["items"]
+    assert group["root_id"] == root["id"]
+    assert group["revision_count"] == 3
+    assert group["id"] == same_time_edits[-1]["id"]
+    assert group["export_filename"] == "Widget_Box_white.png"
+    assert group["prompt"] == same_time_edits[-1]["prompt"]
+    revisions = group["revisions"]
+    assert [entry["id"] for entry in revisions] == [
         root["id"],
-        second["id"],
-        continued["id"],
-        branch["id"],
-    }
-    assert all("revisions" not in item for item in history)
+        *(entry["id"] for entry in same_time_edits),
+    ]
+    assert [entry["version"] for entry in revisions] == [1, 2, 3]
+    assert [entry["parent_id"] for entry in revisions] == [None, root["id"], root["id"]]
+    assert all("source_url" not in entry for entry in revisions)
+    assert all(
+        entry["export_filename"] == group["export_filename"] for entry in revisions
+    )
+
+    for url in ("/api/history", "/api/history?limit=200"):
+        newest, older = client.get(url, headers=api_env).json()["items"]
+        assert newest == group
+        assert older["root_id"] == older["id"] == legacy["id"]
+        assert older["revision_count"] == 1
+        assert older["revisions"][0]["version"] == 1
+        assert older["revisions"][0]["parent_id"] is None
+    for limit in (0, 201):
+        assert (
+            client.get(f"/api/history?limit={limit}", headers=api_env).status_code
+            == 422
+        )
 
 
 def test_refinement_records_exact_usage_as_an_independent_charge(

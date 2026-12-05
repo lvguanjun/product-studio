@@ -231,6 +231,65 @@ def test_exports_use_active_revisions_at_the_start_of_export() -> None:
 
 
 @pytest.mark.node
+def test_history_refinement_syncs_matching_batch_lineage_and_isolates_exports() -> None:
+    result = _run_node(
+        """
+        const product = (id, root_id, parent_id, created_at) => ({
+          id, root_id, parent_id, created_at, filename: `${id}.png`,
+        });
+        const root = product("mug", "mug", null, 1);
+        const historyEdit = product("mug-history-edit", "mug", "mug", 2);
+        const other = product("box", "box", null, 3);
+        const historyOnly = product("lamp", "lamp", null, 4);
+        const zips = [];
+        const controller = bc.createBatchController({ adapters: {
+          createObjectUrl: () => "blob:source",
+          generateImage: async ({ file }) => ({
+            ok: true, data: file.name === "mug.png" ? root : other,
+          }),
+          refineImage: async ({ parent_id }) => ({
+            ok: true, data: parent_id === historyEdit.id
+              ? product("mug-new", "mug", historyEdit.id, 5)
+              : product("lamp-new", "lamp", historyOnly.id, 6),
+          }),
+          exportZip: (filenames) => zips.push(filenames),
+        } });
+        controller.addFiles([
+          { name: "mug.png", type: "image/png" },
+          { name: "box.png", type: "image/png" },
+        ]);
+        await controller.runBatch({ prompt: "White" });
+        await controller.runRefinement(historyEdit, {
+          edit_instruction: "Restore badge", historyRevisions: [root, historyEdit],
+        });
+        await controller.runRefinement(historyOnly, {
+          edit_instruction: "Restore shadow", historyRevisions: [historyOnly],
+        });
+        await controller.exportToZip();
+        const items = controller.getSnapshot().items;
+        const selected = controller.selectRevision(items[0].uid, historyEdit.id);
+        return {
+          zips, selected,
+          items: items.map(({ activeRevisionId, revisions }) => ({
+            activeRevisionId, revisions: revisions.map(({ id }) => id),
+          })),
+        };
+        """
+    )
+    assert result == {
+        "zips": [["mug-new.png", "box.png"]],
+        "selected": True,
+        "items": [
+            {
+                "activeRevisionId": "mug-new",
+                "revisions": ["mug", "mug-history-edit", "mug-new"],
+            },
+            {"activeRevisionId": "box", "revisions": ["box"]},
+        ],
+    }
+
+
+@pytest.mark.node
 def test_pure_toolbar_prompt_dock_drawer_and_cost_derivations() -> None:
     result = _run_node(
         """

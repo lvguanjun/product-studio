@@ -103,7 +103,7 @@ class ProductImageWrite:
     cost_source: str
     key_fingerprint: str
     preprocess: dict[str, Any]
-    created_at: int
+    created_at: float
     source_id: str | None = None
     root_id: str | None = None
     parent_id: str | None = None
@@ -290,8 +290,8 @@ class ProductImageStore:
 
         from product_studio.balance import resolve_record_cost
 
-        records: list[dict[str, Any]] = []
-        for _, record in self._iter_sidecar_records():
+        lineages: dict[str, list[dict[str, Any]]] = {}
+        for path, record in self._iter_sidecar_records():
             raw_filename = record.get("filename")
             if not isinstance(raw_filename, str):
                 continue
@@ -304,17 +304,43 @@ class ProductImageStore:
                 record["cost_source"] = cost_source
             if not record.get("export_filename"):
                 record["export_filename"] = resolved_img.export_filename
-            records.append(record)
+            record["id"] = record.get("id") or path.stem
+            record["root_id"] = record.get("root_id") or record["id"]
+            record.setdefault("parent_id", None)
+            lineages.setdefault(record["root_id"], []).append(record)
 
-        records.sort(key=lambda item: item.get("created_at", 0), reverse=True)
-        history = records[:limit]
-        for record in history:
-            record.pop("source_url", None)
-            source_id = record.get("source_id")
-            if isinstance(source_id, str):
-                source_filename, source_url = _source_image_reference(source_id)
-                if self.resolve_source_image(source_filename) is not None:
-                    record["source_url"] = source_url
+        def revision_order(record: dict[str, Any]) -> tuple[float, str]:
+            created_at = record.get("created_at")
+            return (
+                created_at if isinstance(created_at, (int, float)) else 0,
+                record["id"],
+            )
+
+        for revisions in lineages.values():
+            revisions.sort(key=revision_order)
+        ordered = sorted(
+            lineages.values(),
+            key=lambda revisions: revision_order(revisions[-1]),
+            reverse=True,
+        )
+
+        history: list[dict[str, Any]] = []
+        for revisions in ordered[:limit]:
+            for version, record in enumerate(revisions, start=1):
+                record["version"] = version
+                record.pop("source_url", None)
+                source_id = record.get("source_id")
+                if isinstance(source_id, str):
+                    source_filename, source_url = _source_image_reference(source_id)
+                    if self.resolve_source_image(source_filename) is not None:
+                        record["source_url"] = source_url
+            history.append(
+                {
+                    **revisions[-1],
+                    "revision_count": len(revisions),
+                    "revisions": revisions,
+                }
+            )
         return history
 
     def build_zip_export(self, filenames: Sequence[str]) -> io.BytesIO | None:

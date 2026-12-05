@@ -2243,7 +2243,7 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
     font-size: 12px;
   }
 
-  .history-card .badge {
+  .history-card .badge-done {
     display: none;
   }
 

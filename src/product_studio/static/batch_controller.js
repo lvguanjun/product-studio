@@ -431,6 +431,11 @@
     return revision?.root_id || revision?.id;
   }
 
+  function compareRevisionOrder(left, right) {
+    return (left.created_at ?? 0) - (right.created_at ?? 0) ||
+      (left.id > right.id ? 1 : left.id < right.id ? -1 : 0);
+  }
+
   function allocateUniqueExportFilename(desiredName, usedLowerNames) {
     const safeName = basenameOf(desiredName) || "product_white.png";
     const lower = safeName.toLowerCase();
@@ -873,13 +878,19 @@
       return true;
     }
 
-    function syncRevision(revision) {
+    function syncRevision(revision, historyRevisions) {
       const rootId = revisionRootId(revision);
       if (!rootId) return;
       for (const item of getCompletedItems()) {
         if (revisionRootId(item.result) !== rootId) continue;
-        if (!item.revisions.some((entry) => entry.id === revision.id)) {
-          item.revisions = [...item.revisions, revision];
+        const revisions = new Map(item.revisions.map((entry) => [entry.id, entry]));
+        for (const entry of historyRevisions) {
+          if (revisionRootId(entry) === rootId) revisions.set(entry.id, entry);
+        }
+        revisions.set(revision.id, revision);
+        item.revisions = [...revisions.values()];
+        if (item.revisions.every((entry) => Number.isFinite(entry.created_at))) {
+          item.revisions.sort(compareRevisionOrder);
         }
         selectRevision(item.uid, revision.id);
       }
@@ -894,7 +905,9 @@
       };
     }
 
-    async function runRefinement(parent, { edit_instruction, model, quality } = {}) {
+    async function runRefinement(parent, {
+      edit_instruction, model, quality, historyRevisions = [],
+    } = {}) {
       const rootId = revisionRootId(parent);
       const instruction = String(edit_instruction || "").trim();
       if (!parent?.id || !instruction) return { skipped: true, reason: "unavailable" };
@@ -933,7 +946,7 @@
       }
       if (revision) {
         refinements.delete(rootId);
-        syncRevision(revision);
+        syncRevision(revision, historyRevisions);
       } else {
         refinements.set(rootId, { ...draft, refineError });
       }
@@ -1488,6 +1501,7 @@
   return {
     createBatchController,
     revisionRootId,
+    compareRevisionOrder,
     resolvePrimaryExportMode,
     computeToolbarState,
     isPromptModified,

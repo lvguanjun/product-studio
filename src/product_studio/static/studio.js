@@ -1176,7 +1176,8 @@ function handleControllerChange(snapshot, event) {
     if (activeCompareView?.rootId === rootId) renderRefinementStatus();
     if (revision) {
       showToast("微调完成，已生成新版本");
-      void loadHistory();
+      updateHistoryRevision(rootId, revision);
+      void loadHistory({ background: true });
     } else if (refineError) {
       showToast(`微调失败：${refineError}`);
     }
@@ -1485,13 +1486,16 @@ function renderCompareModal({
   const dl = document.getElementById("modalDownloadLink");
   dl.href = productImage.url;
   dl.download = BatchController.deriveExportFilename(productImage);
+  updateCompareNavigation(index, count);
+}
 
+function updateCompareNavigation(index, count) {
   const prevBtn = document.getElementById("modalPrevBtn");
   const nextBtn = document.getElementById("modalNextBtn");
   prevBtn.hidden = count <= 1;
   nextBtn.hidden = count <= 1;
   prevBtn.disabled = index <= 0;
-  nextBtn.disabled = index >= count - 1;
+  nextBtn.disabled = index < 0 || index >= count - 1;
 }
 
 function renderCompareModalForBatch(item) {
@@ -1559,16 +1563,31 @@ function openCompareModal(uid) {
 function openHistoryPreviewModal(index) {
   const item = historyItems[index];
   if (!item) return;
+  renderCompareModalForHistory(item);
+  showCompareModal();
+}
+
+function renderCompareModalForHistory(item, revisionId = item.id) {
+  const rootId = BatchController.revisionRootId(item);
+  const revisions = item.revisions ?? [item];
+  const productImage = revisions.find((entry) => entry.id === revisionId) ?? item;
   activeCompareMode = "history";
-  activeCompareUid = String(index);
+  activeCompareUid = rootId;
   renderCompareModal({
     name: item.orig_name,
-    index,
+    index: historyItems.findIndex((entry) => BatchController.revisionRootId(entry) === rootId),
     count: historyItems.length,
-    productImage: item,
-    sourceUrl: item.source_url,
+    productImage,
+    sourceUrl: productImage.source_url,
+    revisions,
+    onSelectRevision: (nextId) => renderCompareModalForHistory(item, nextId),
   });
-  showCompareModal();
+}
+
+function findHistoryCompareEntry(rootId, compareEntry) {
+  return document.querySelector(
+    `#historyGrid [data-root-id="${CSS.escape(rootId)}"] [data-compare-entry="${compareEntry}"]`
+  );
 }
 
 function showCompareModal() {
@@ -1583,9 +1602,14 @@ function showCompareModal() {
     id: "compare-modal",
     container: modal,
     ...(isAlreadyOpen ? {} : {
-      returnFocus: () => returnFocus.isConnected || !compareEntry
-        ? returnFocus
-        : returnCard?.querySelector(`[data-compare-entry="${compareEntry}"]`),
+      returnFocus: () => {
+        if (returnFocus.isConnected || !compareEntry) return returnFocus;
+        if (returnCard?.dataset.rootId) {
+          return findHistoryCompareEntry(returnCard.dataset.rootId, compareEntry) ??
+            document.getElementById("tabHistory");
+        }
+        return returnCard?.querySelector(`[data-compare-entry="${compareEntry}"]`);
+      },
     }),
     initialFocus: () => document.getElementById("closeModalBtn"),
     onDismiss: () => closeModal(),
@@ -1595,8 +1619,9 @@ function showCompareModal() {
 
 function stepCompareModal(delta) {
   if (activeCompareMode === "history") {
-    const next = Number(activeCompareUid) + delta;
-    if (next >= 0 && next < historyItems.length) openHistoryPreviewModal(next);
+    const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === activeCompareUid);
+    const next = index + delta;
+    if (index >= 0 && next >= 0 && next < historyItems.length) openHistoryPreviewModal(next);
     return;
   }
   const list = batchController.getCompletedItems();
@@ -1638,38 +1663,81 @@ function switchTab(tab) {
   if (!isBatch) loadHistory();
 }
 
-async function loadHistory() {
+async function loadHistory({ background = false } = {}) {
   const loadId = ++historyLoadId;
   const grid = document.getElementById("historyGrid");
-  const countPill = document.getElementById("historyCountPill");
-  grid.innerHTML = `<div class="panel empty-history">加载历史记录中...</div>`;
+  if (!background && !historyItems.length) {
+    grid.innerHTML = `<div class="panel empty-history">加载历史记录中...</div>`;
+  }
   try {
     const response = await fetch("/api/history?limit=40");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     if (loadId !== historyLoadId) return;
     historyItems = data.items || [];
-    countPill.textContent = `当前展示 ${historyItems.length} 条（最多 40 条）`;
-    if (!historyItems.length) {
-      grid.innerHTML = `<div class="panel empty-history">暂无历史生成记录</div>`;
-      return;
-    }
-    grid.innerHTML = "";
-    historyItems.forEach((item, index) => {
-      const card = document.createElement("article");
-      card.className = "item-card history-card";
-      card.innerHTML = `
+    renderHistoryGrid();
+  } catch {
+    if (loadId !== historyLoadId || background || historyItems.length) return;
+    grid.innerHTML = `
+      <div class="panel empty-history">
+        <span>加载历史记录失败，请检查服务连接后重试。</span>
+        <button type="button" class="btn btn-sm" onclick="loadHistory()">重新加载</button>
+      </div>
+    `;
+  }
+}
+
+function updateHistoryRevision(rootId, revision) {
+  const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === rootId);
+  if (index < 0) return;
+  const group = historyItems[index];
+  const revisions = [...(group.revisions ?? [group]).filter((entry) => entry.id !== revision.id), revision];
+  revisions.sort(BatchController.compareRevisionOrder);
+  const updated = {
+    ...revisions.at(-1),
+    orig_name: group.orig_name,
+    revision_count: revisions.length,
+    revisions,
+  };
+  historyItems[index] = updated;
+  historyItems.sort((left, right) => BatchController.compareRevisionOrder(right, left));
+  renderHistoryGrid();
+  if (activeCompareMode !== "history" || activeCompareUid === null) return;
+  if (activeCompareUid === rootId) {
+    renderCompareModalForHistory(updated, revision.id);
+  } else {
+    const current = historyItems.find((item) => BatchController.revisionRootId(item) === activeCompareUid);
+    if (current) updateCompareNavigation(historyItems.indexOf(current), historyItems.length);
+  }
+}
+
+function renderHistoryGrid() {
+  const grid = document.getElementById("historyGrid");
+  document.getElementById("historyCountPill").textContent = `当前展示 ${historyItems.length} 组（最多 40 组）`;
+  if (!historyItems.length) {
+    grid.innerHTML = `<div class="panel empty-history">暂无历史生成记录</div>`;
+    return;
+  }
+  const focused = document.activeElement;
+  const focusedRootId = focused.closest("#historyGrid .history-card")?.dataset.rootId;
+  const compareEntry = focused.dataset.compareEntry;
+  grid.replaceChildren(...historyItems.map((item, index) => {
+    const card = document.createElement("article");
+    card.className = "item-card history-card";
+    card.dataset.rootId = BatchController.revisionRootId(item);
+    card.innerHTML = `
         <div class="item-header">
           <span class="item-title" title="${escapeHtml(item.orig_name)}">${escapeHtml(
         item.orig_name
       )}</span>
+          ${item.revision_count > 1 ? `<span class="badge badge-running">${Number(item.revision_count)} 版</span>` : ""}
           <span class="badge badge-done">${escapeHtml(item.output_size)}</span>
         </div>
         <div class="img-pane result-pane">
-          <button type="button" class="img-pane-trigger" aria-label="查看大图 ${escapeHtml(
+          <button type="button" class="img-pane-trigger" data-compare-entry="preview" aria-label="对比 / 微调 ${escapeHtml(
             item.orig_name
           )}" onclick="openHistoryPreviewModal(${index})">
-            <img src="${item.url}" alt="${escapeHtml(item.orig_name)} 白底成品" />
+            <img src="${escapeHtml(item.url)}" alt="${escapeHtml(item.orig_name)} 白底成品" />
             <span class="safe-frame-guide" aria-hidden="true"></span>
           </button>
         </div>
@@ -1681,23 +1749,18 @@ async function loadHistory() {
             item.created_at * 1000
           ).toLocaleString()}</span>
           <div class="item-footer-group">
-            <button class="btn btn-sm history-preview-btn" type="button" onclick="openHistoryPreviewModal(${index})">质检大图</button>
-            <a class="btn btn-sm btn-primary" href="${item.url}" download="${escapeHtml(
+            <button class="btn btn-sm history-preview-btn" type="button" data-compare-entry="refine" onclick="openHistoryPreviewModal(${index})">对比 / 微调</button>
+            <a class="btn btn-sm btn-primary" href="${escapeHtml(item.url)}" download="${escapeHtml(
         BatchController.deriveExportFilename(item)
       )}">下载</a>
           </div>
         </div>
       `;
-      grid.appendChild(card);
-    });
-  } catch {
-    if (loadId !== historyLoadId) return;
-    grid.innerHTML = `
-      <div class="panel empty-history">
-        <span>加载历史记录失败，请检查服务连接后重试。</span>
-        <button type="button" class="btn btn-sm" onclick="loadHistory()">重新加载</button>
-      </div>
-    `;
+    return card;
+  }));
+  if (focusedRootId && compareEntry) {
+    const entry = findHistoryCompareEntry(focusedRootId, compareEntry) ?? document.getElementById("tabHistory");
+    entry.focus({ preventScroll: true });
   }
 }
 
@@ -1746,6 +1809,7 @@ function bindStudioEvents() {
       edit_instruction: instruction.value,
       model: document.getElementById("refinementModel").value,
       quality: document.getElementById("refinementQuality").value,
+      historyRevisions: activeCompareMode === "history" ? activeCompareView.revisions : undefined,
     });
   });
   let isDraggingSlider = false;

@@ -124,7 +124,7 @@ docker build -t product-studio .
 | `POST /api/generate` | 上传原图并调用模型生成白底成品图，持久化图片与元数据 |
 | `POST /api/refine` | 传入 JSON `parent_id`、`edit_instruction`（去除首尾空白后 1–2000 字符）及可选 `model`、`quality`，生成新版本，继承上一版的导出尺寸与格式 |
 | `GET /api/outputs/{filename}` | 获取已生成的成品图文件 |
-| `GET /api/history?limit=40` | 获取历史生成记录（按创建时间倒序） |
+| `GET /api/history?limit=40` | 按最新活动倒序获取历史分组，每组包含完整版本记录（`limit` 为 1–200 组） |
 | `POST /api/download-zip` | 传入 `{"filenames": [...]}` 批量打包下载成品图 ZIP |
 
 微调使用 `OUTPUT_DIR/.raw/` 中的上游原尺寸 PNG 和可用的保留原图。`.raw/` 与 `.sources/` 随 `OUTPUT_DIR` 手动管理，`.raw/` 不对外提供下载或 ZIP 导出。
