@@ -4,7 +4,8 @@ import binascii
 import os
 import secrets
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, cast
 
@@ -187,7 +188,7 @@ async def healthz() -> JSONResponse:
 
 
 @router.get("/api/config")
-async def get_config(
+def get_config(
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
     settings_store: Annotated[SettingsStore, Depends(get_settings_store)],
 ) -> JSONResponse:
@@ -210,7 +211,7 @@ async def get_config(
 
 
 @router.put("/api/settings")
-async def update_settings(
+def update_settings(
     body: AdvancedSettings,
     settings_store: Annotated[SettingsStore, Depends(get_settings_store)],
 ) -> JSONResponse:
@@ -219,7 +220,7 @@ async def update_settings(
 
 
 @router.get("/api/balance")
-async def get_balance(
+def get_balance(
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
 ) -> JSONResponse:
     gateway_config = load_gateway_config_from_env()
@@ -311,7 +312,7 @@ async def refine_image(
 
 
 @router.get("/api/outputs/{filename}")
-async def get_output_file(
+def get_output_file(
     filename: str,
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
 ) -> FileResponse:
@@ -331,7 +332,7 @@ async def list_history(
 
 
 @router.get("/api/sources/{filename}")
-async def get_source_image(
+def get_source_image(
     filename: str,
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
 ) -> FileResponse:
@@ -353,7 +354,7 @@ async def download_zip(
     if not body.filenames:
         raise HTTPException(status_code=400, detail="没有可打包的文件")
 
-    zip_buffer = image_store.build_zip_export(body.filenames)
+    zip_buffer = await asyncio.to_thread(image_store.build_zip_export, body.filenames)
     if zip_buffer is None:
         raise HTTPException(status_code=404, detail="未找到对应的生成图片")
 
@@ -411,7 +412,19 @@ def create_app(
         else HttpxUpstreamImageTransport()
     )
 
-    app = FastAPI(title="速卖通白底主图批量工作室")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            close_transport = cast(
+                Callable[[], Awaitable[None]] | None,
+                getattr(resolved_upstream_transport, "aclose", None),
+            )
+            if close_transport is not None:
+                await close_transport()
+
+    app = FastAPI(title="速卖通白底主图批量工作室", lifespan=lifespan)
     app.state.output_dir = resolved_output_dir
     app.state.image_store = resolved_image_store
     app.state.balance_ledger = resolved_ledger

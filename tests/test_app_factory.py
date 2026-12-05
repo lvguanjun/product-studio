@@ -224,6 +224,29 @@ def test_create_app_aligns_output_dir_with_injected_image_store_when_output_dir_
     assert not (cwd_dir / "outputs").exists()
 
 
+def test_app_lifespan_closes_upstream_transport_on_shutdown(
+    tmp_path: Path,
+) -> None:
+    from conftest import FakeUpstreamTransport
+
+    from product_studio.app import create_app
+
+    class ClosableTransport(FakeUpstreamTransport):
+        close_count = 0
+
+        async def aclose(self) -> None:
+            self.close_count += 1
+
+    transport = ClosableTransport()
+    app = create_app(output_dir=tmp_path, upstream_transport=transport, load_env=False)
+
+    with TestClient(app) as client:
+        assert client.get("/healthz").status_code == 200
+        assert transport.close_count == 0
+
+    assert transport.close_count == 1
+
+
 def test_create_app_accepts_explicit_upstream_transport(
     tmp_path: Path,
     api_env: dict[str, str],

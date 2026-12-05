@@ -141,33 +141,55 @@ class HttpxUpstreamImageTransport:
     ) -> None:
         self._timeout_seconds = timeout_seconds
         self._http_transport = http_transport
+        self._client: httpx.AsyncClient | None = None
+        self._bound_loop: asyncio.AbstractEventLoop | None = None
 
     @property
     def timeout_seconds(self) -> float:
         return self._timeout_seconds
+
+    async def aclose(self) -> None:
+        client, self._client = self._client, None
+        bound_loop, self._bound_loop = self._bound_loop, None
+        if client is None or bound_loop is None:
+            return
+        if bound_loop is not asyncio.get_running_loop() and bound_loop.is_running():
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(client.aclose(), bound_loop)
+            )
+            return
+        try:
+            await client.aclose()
+        except RuntimeError as exc:
+            if not bound_loop.is_closed() or str(exc) != "Event loop is closed":
+                raise
 
     async def edit_image(
         self, request: UpstreamImageEditRequest
     ) -> UpstreamImageEditResponse:
         images = request.images
         field_name = "image" if len(images) == 1 else "image[]"
-        try:
-            async with httpx.AsyncClient(
+        loop = asyncio.get_running_loop()
+        if self._bound_loop is not loop:
+            await self.aclose()
+        client = self._client
+        if client is None:
+            client = httpx.AsyncClient(
                 timeout=self._timeout_seconds,
                 transport=self._http_transport,
-            ) as client:
-                response = await client.post(
-                    request.endpoint_url,
-                    headers=request.build_headers(),
-                    data=request.build_form_data(),
-                    files=[
-                        (
-                            field_name,
-                            (image.filename, image.image_bytes, image.mime_type),
-                        )
-                        for image in images
-                    ],
-                )
+            )
+            self._client = client
+            self._bound_loop = loop
+        try:
+            response = await client.post(
+                request.endpoint_url,
+                headers=request.build_headers(),
+                data=request.build_form_data(),
+                files=[
+                    (field_name, (image.filename, image.image_bytes, image.mime_type))
+                    for image in images
+                ],
+            )
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(str(exc)) from exc
 
@@ -402,7 +424,7 @@ class ProductImageGenerator:
         self._refinement_guard = refinement_guard or RefinementGuard()
 
     async def generate(self, request: GenerationRequest) -> GenerationOutcome:
-        config = self._configured_gateway()
+        config = await asyncio.to_thread(self._configured_gateway)
         if not request.source_bytes:
             raise InvalidSourceImageError("上传的图片为空")
 
@@ -457,7 +479,9 @@ class ProductImageGenerator:
         parent_id = parent["id"]
         parent_filename = parent.get("filename")
         product = (
-            self._image_store.resolve_product_image(parent_filename)
+            await asyncio.to_thread(
+                self._image_store.resolve_product_image, parent_filename
+            )
             if isinstance(parent_filename, str)
             else None
         )
@@ -469,30 +493,17 @@ class ProductImageGenerator:
                 status_code=422,
                 detail=f"微调指令须为 1 至 {MAX_EDIT_INSTRUCTION_LENGTH} 个字符",
             )
-        config = self._configured_gateway()
+        config = await asyncio.to_thread(self._configured_gateway)
 
         stored_format = infer_export_format(product.stored_filename, parent.get("mime"))
-        parent_image = await asyncio.to_thread(
-            _read_edit_image,
-            self._image_store.resolve_raw_image(parent_id),
-            "image/png",
-        )
-        if parent_image is None:
-            parent_image = await asyncio.to_thread(
-                _read_edit_image, product.path, EXPORT_MIME_TYPES[stored_format]
-            )
-        if parent_image is None:
-            raise GenerationError(status_code=404, detail="未找到要微调的图片")
         stored_source_id = parent.get("source_id")
         source_id = stored_source_id if isinstance(stored_source_id, str) else None
-        source_image = (
-            await asyncio.to_thread(
-                _read_edit_image,
-                self._image_store.resolve_source_image(f"{source_id}.jpg"),
-                "image/jpeg",
-            )
-            if source_id
-            else None
+        parent_image, source_image = await asyncio.to_thread(
+            self._read_refinement_images,
+            parent_id,
+            product.path,
+            stored_format,
+            source_id,
         )
 
         root = (
@@ -546,6 +557,31 @@ class ProductImageGenerator:
             parent_id=parent_id,
             edit_instruction=edit_instruction,
         )
+
+    def _read_refinement_images(
+        self,
+        parent_id: str,
+        exported_path: Path,
+        stored_format: ExportFormat,
+        source_id: str | None,
+    ) -> tuple[UpstreamEditImage, UpstreamEditImage | None]:
+        parent_image = _read_edit_image(
+            self._image_store.resolve_raw_image(parent_id), "image/png"
+        )
+        if parent_image is None:
+            parent_image = _read_edit_image(
+                exported_path, EXPORT_MIME_TYPES[stored_format]
+            )
+        if parent_image is None:
+            raise GenerationError(status_code=404, detail="未找到要微调的图片")
+        source_image = (
+            _read_edit_image(
+                self._image_store.resolve_source_image(f"{source_id}.jpg"), "image/jpeg"
+            )
+            if source_id
+            else None
+        )
+        return parent_image, source_image
 
     def _configured_gateway(self) -> GatewayConfig:
         config = self._config_loader()
@@ -622,7 +658,7 @@ class ProductImageGenerator:
             raise UpstreamQueueTimeoutError(
                 str(exc), retry_after_seconds=exc.retry_after_seconds
             ) from exc
-        except (UpstreamTimeoutError, httpx.TimeoutException) as exc:
+        except UpstreamTimeoutError as exc:
             raise UpstreamRequestTimeoutError() from exc
         except Exception as exc:
             raise UpstreamGatewayError(f"请求网关失败: {exc}") from exc

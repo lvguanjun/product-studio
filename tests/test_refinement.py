@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import threading
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,7 @@ from conftest import ClientFactory, FakeUpstreamTransport, UpstreamOutcome
 from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
+from product_studio.app import create_app
 from product_studio.balance import BalanceConfig
 from product_studio.generation import (
     UpstreamImageEditRequest,
@@ -95,6 +97,67 @@ def test_generation_retains_private_raw_png_and_export_settings(
         json={"filenames": [f".raw/{raw_filename}", raw_filename]},
     )
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("retain_raw", [True, False])
+@pytest.mark.anyio
+async def test_refinement_resolves_and_reads_images_off_the_event_loop(
+    retain_raw: bool,
+    tmp_path: Path,
+    api_env: dict[str, str],
+    fake_upstream_transport: FakeUpstreamTransport,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_upstream_transport.set_image_response(_cropped_product_png())
+    app = create_app(
+        output_dir=tmp_path, upstream_transport=fake_upstream_transport, load_env=False
+    )
+    event_loop_thread = threading.get_ident()
+    resolved: dict[Path, set[int]] = {}
+    read: dict[Path, set[int]] = {}
+    resolve_path = Path.resolve
+    read_bytes = Path.read_bytes
+
+    def record_resolve(path: Path, strict: bool = False) -> Path:
+        if path.is_relative_to(tmp_path):
+            resolved.setdefault(path, set()).add(threading.get_ident())
+        return resolve_path(path, strict=strict)
+
+    def record_read(path: Path) -> bytes:
+        if path.is_relative_to(tmp_path):
+            read.setdefault(path, set()).add(threading.get_ident())
+        return read_bytes(path)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", headers=api_env
+    ) as client:
+        generated = await client.post(
+            "/api/generate",
+            files={"file": ("box.png", _cropped_product_png(), "image/png")},
+            data={"prompt": "white background", "export_size": "native"},
+        )
+        assert generated.status_code == 200, generated.text
+        revision = generated.json()
+        exported = tmp_path / revision["filename"]
+        raw = tmp_path / ".raw" / f"{revision['id']}.png"
+        source = tmp_path / ".sources" / f"{revision['source_id']}.jpg"
+        if not retain_raw:
+            raw.unlink()
+        monkeypatch.setattr(Path, "resolve", record_resolve)
+        monkeypatch.setattr(Path, "read_bytes", record_read)
+        refined = await client.post(
+            "/api/refine",
+            json={"parent_id": revision["id"], "edit_instruction": "Fix the shadow"},
+        )
+
+    assert refined.status_code == 200, refined.text
+    parent = raw if retain_raw else exported
+    for path in {exported, parent, source}:
+        assert path in resolved
+        assert event_loop_thread not in resolved[path], path
+    for path in (parent, source):
+        assert path in read
+        assert event_loop_thread not in read[path], path
 
 
 def test_refinement_uses_the_raw_parent_and_retained_source_image(

@@ -320,6 +320,52 @@ class UpstreamGate:
         elapsed = max(0.0, self._clock() - before)
         return remaining_wait_budget - elapsed
 
+    async def _acquire_dispatch_slot(
+        self,
+        semaphore: asyncio.Semaphore,
+        remaining_wait_budget: float,
+    ) -> float:
+        while True:
+            now = self._clock()
+            cooldown_wait = max(0.0, self._cooldown_until - now)
+            if cooldown_wait > 0:
+                remaining_wait_budget = await self._sleep_within_budget(
+                    cooldown_wait, remaining_wait_budget
+                )
+                continue
+
+            if remaining_wait_budget <= 0:
+                raise GateQueueTimeoutError(self._suggested_retry_after())
+            acquire_started = self._clock()
+            try:
+                await asyncio.wait_for(
+                    semaphore.acquire(), timeout=remaining_wait_budget
+                )
+            except TimeoutError as exc:
+                raise GateQueueTimeoutError(self._suggested_retry_after()) from exc
+            remaining_wait_budget -= max(0.0, self._clock() - acquire_started)
+            if remaining_wait_budget < 0:
+                semaphore.release()
+                raise GateQueueTimeoutError(self._suggested_retry_after())
+
+            now = self._clock()
+            cooldown_wait = max(0.0, self._cooldown_until - now)
+            if cooldown_wait > 0:
+                semaphore.release()
+                remaining_wait_budget = await self._sleep_within_budget(
+                    cooldown_wait, remaining_wait_budget
+                )
+                continue
+
+            ipm_wait = self._ipm_wait_seconds(now)
+            if ipm_wait > 0:
+                semaphore.release()
+                remaining_wait_budget = await self._sleep_within_budget(
+                    ipm_wait, remaining_wait_budget
+                )
+                continue
+            return remaining_wait_budget
+
     async def execute(
         self,
         dispatch: Callable[[], Awaitable[ResponseT]],
@@ -331,59 +377,16 @@ class UpstreamGate:
         remaining_wait_budget = self._config.queue_timeout_seconds
         attempt = 0
         while True:
-            while True:
-                now = self._clock()
-                cooldown_wait = max(0.0, self._cooldown_until - now)
-                if cooldown_wait > 0:
-                    remaining_wait_budget = await self._sleep_within_budget(
-                        cooldown_wait, remaining_wait_budget
-                    )
-                    continue
-
-                if remaining_wait_budget <= 0:
-                    raise GateQueueTimeoutError(self._suggested_retry_after())
-                acquire_started = self._clock()
-                try:
-                    await asyncio.wait_for(
-                        semaphore.acquire(), timeout=remaining_wait_budget
-                    )
-                except TimeoutError as exc:
-                    raise GateQueueTimeoutError(self._suggested_retry_after()) from exc
-                remaining_wait_budget -= max(0.0, self._clock() - acquire_started)
-                if remaining_wait_budget < 0:
-                    semaphore.release()
-                    raise GateQueueTimeoutError(self._suggested_retry_after())
-
-                now = self._clock()
-                cooldown_wait = max(0.0, self._cooldown_until - now)
-                if cooldown_wait > 0:
-                    semaphore.release()
-                    remaining_wait_budget = await self._sleep_within_budget(
-                        cooldown_wait, remaining_wait_budget
-                    )
-                    continue
-
-                ipm_wait = self._ipm_wait_seconds(now)
-                if ipm_wait > 0:
-                    semaphore.release()
-                    remaining_wait_budget = await self._sleep_within_budget(
-                        ipm_wait, remaining_wait_budget
-                    )
-                    continue
-
-                try:
-                    if before_dispatch is not None:
-                        before_dispatch()
-                except BaseException:
-                    semaphore.release()
-                    raise
-
-                if self._config.ipm_limit > 0:
-                    self._dispatch_timestamps.append(self._clock())
-                break
+            remaining_wait_budget = await self._acquire_dispatch_slot(
+                semaphore, remaining_wait_budget
+            )
 
             should_retry = False
             try:
+                if before_dispatch is not None:
+                    before_dispatch()
+                if self._config.ipm_limit > 0:
+                    self._dispatch_timestamps.append(self._clock())
                 response = await dispatch()
                 if is_retryable_status(
                     response.status_code

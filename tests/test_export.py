@@ -2,18 +2,58 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
+import httpx
+import pytest
 from conftest import ClientFactory, FakeUpstreamTransport
 from PIL import Image
+
+from product_studio.app import create_app
 
 
 def _make_png_bytes(color: tuple[int, int, int] = (255, 255, 255)) -> bytes:
     buf = io.BytesIO()
     Image.new("RGB", (32, 32), color).save(buf, format="PNG")
     return buf.getvalue()
+
+
+@pytest.mark.anyio
+async def test_zip_export_compresses_product_images_off_the_event_loop(
+    tmp_path: Path,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    filename = "sample.png"
+    product_bytes = _make_png_bytes()
+    (tmp_path / filename).write_bytes(product_bytes)
+    event_loop_thread = threading.get_ident()
+    compression_threads: list[int] = []
+    write = zipfile.ZipFile.write
+
+    def record_write(
+        archive: zipfile.ZipFile, path: Path, arcname: str | None = None
+    ) -> None:
+        compression_threads.append(threading.get_ident())
+        write(archive, path, arcname=arcname)
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", record_write)
+    app = create_app(output_dir=tmp_path, load_env=False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.post(
+            "/api/download-zip", headers=auth_headers, json={"filenames": [filename]}
+        )
+
+    assert response.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        assert archive.read(filename) == product_bytes
+    assert compression_threads
+    assert event_loop_thread not in compression_threads
 
 
 def test_product_image_download_strips_random_id_prefix_in_content_disposition(

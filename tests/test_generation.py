@@ -528,6 +528,90 @@ async def test_generator_offloads_preprocess_and_postprocess_to_worker_threads(
     assert observed_threads["postprocess"] != event_loop_thread_id
 
 
+@pytest.fixture
+def upstream_edit_request() -> UpstreamImageEditRequest:
+    return UpstreamImageEditRequest(
+        base_url="https://gateway.example/v1",
+        api_key="sk-test",
+        model="gpt-image-2.5-sunburst",
+        prompt="white background",
+        size="auto",
+        quality="medium",
+        output_format="png",
+        images=(UpstreamEditImage(b"source", "input.png", "image/png"),),
+    )
+
+
+@pytest.fixture
+def http_clients(monkeypatch: pytest.MonkeyPatch) -> list[httpx.AsyncClient]:
+    clients: list[httpx.AsyncClient] = []
+    original_client = httpx.AsyncClient
+
+    def make_http_client(**kwargs: Any) -> httpx.AsyncClient:
+        client = original_client(**kwargs)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_http_client)
+    return clients
+
+
+@pytest.mark.anyio
+async def test_httpx_transport_reuses_client_until_closed(
+    http_clients: list[httpx.AsyncClient],
+    upstream_edit_request: UpstreamImageEditRequest,
+) -> None:
+    transport = HttpxUpstreamImageTransport(
+        http_transport=httpx.MockTransport(lambda _: httpx.Response(200))
+    )
+    assert http_clients == []
+    assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+    assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+    assert len(http_clients) == 1
+    assert not http_clients[0].is_closed
+
+    await transport.aclose()
+    await transport.aclose()
+    assert http_clients[0].is_closed
+
+    assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+    assert len(http_clients) == 2
+    await transport.aclose()
+
+
+def test_httpx_transport_replaces_client_when_its_loop_has_closed(
+    http_clients: list[httpx.AsyncClient],
+    upstream_edit_request: UpstreamImageEditRequest,
+) -> None:
+    previous_loop = asyncio.new_event_loop()
+
+    class LoopBoundMockTransport(httpx.MockTransport):
+        async def aclose(self) -> None:
+            if len(http_clients) == 1:
+                previous_loop.call_soon(lambda: None)
+
+    transport = HttpxUpstreamImageTransport(
+        http_transport=LoopBoundMockTransport(lambda _: httpx.Response(200))
+    )
+    try:
+        response = previous_loop.run_until_complete(
+            transport.edit_image(upstream_edit_request)
+        )
+        assert response.status_code == 200
+    finally:
+        previous_loop.close()
+
+    async def edit_on_new_loop() -> None:
+        assert (await transport.edit_image(upstream_edit_request)).status_code == 200
+        assert len(http_clients) == 2
+        assert http_clients[0].is_closed
+        assert not http_clients[1].is_closed
+        await transport.aclose()
+        assert http_clients[1].is_closed
+
+    asyncio.run(edit_on_new_loop())
+
+
 @pytest.mark.anyio
 async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> None:
     transport = HttpxUpstreamImageTransport()
@@ -554,6 +638,7 @@ async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> N
                 images=(UpstreamEditImage(_encode_png(), "input.png", "image/png"),),
             )
         )
+    await custom.aclose()
 
     captured: dict[str, Any] = {}
 
@@ -590,6 +675,7 @@ async def test_httpx_transport_uses_180s_timeout_and_wraps_timeout_errors() -> N
     assert ok_response.status_code == 200
     assert ok_response.headers["x-request-id"] == "req-123"
     assert ok_response.json() == {"data": [{"b64_json": "AAAA"}]}
+    await ok_transport.aclose()
 
 
 @pytest.mark.parametrize(
@@ -642,6 +728,7 @@ async def test_httpx_transport_sends_ordered_image_parts(
             images=images,
         )
     )
+    await transport.aclose()
 
 
 @pytest.mark.parametrize(

@@ -170,7 +170,7 @@ def _min_channel(image: Image.Image) -> Image.Image:
 def _build_outer_near_white_mask(image: Image.Image) -> Image.Image:
     width, height = image.size
     red, green, blue = image.split()
-    min_channel = _min_channel(image)
+    min_channel = ImageChops.darker(ImageChops.darker(red, green), blue)
     max_channel = ImageChops.lighter(ImageChops.lighter(red, green), blue)
     chroma = ImageChops.subtract(max_channel, min_channel)
 
