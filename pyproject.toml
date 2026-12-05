@@ -23,6 +23,7 @@ build-backend = "uv_build"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+verbosity_assertions = 2
 markers = [
     "node: tests that execute JavaScript checks via Node.js",
     "browser: layout and DOM smoke tests executed via headless Chrome CDP",

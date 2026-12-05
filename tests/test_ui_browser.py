@@ -13,11 +13,17 @@ from product_studio.app import STATIC_DIR
 from product_studio.catalog import list_public_models, list_public_presets
 from product_studio.settings import FACTORY_DEFAULTS
 
+pytestmark = [
+    pytest.mark.browser,
+    pytest.mark.node,
+    pytest.mark.skipif(
+        os.getenv("CI", "").lower() != "true",
+        reason="Browser tests run in CI only",
+    ),
+]
+
 
 def _find_chrome_binary() -> str | None:
-    env_bin = os.getenv("CHROME_BIN")
-    if env_bin and Path(env_bin).exists():
-        return env_bin
     for candidate in ("google-chrome", "chromium", "chromium-browser"):
         found = shutil.which(candidate)
         if found:

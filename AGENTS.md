@@ -14,7 +14,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 ### Verification
 
-Before committing or finishing a task, run `./scripts/check.sh` as-is (mirrors CI: Ruff lint/format, Pyright, and Pytest). Browser tests in `tests/test_ui_browser.py` skip locally when Chrome is absent and run in CI.
+Before committing or finishing a task, run `./scripts/check.sh` as-is (Ruff lint/format, Pyright, and Pytest) with `yield_time_ms >= 15000` (or omit it for the default timeout) so checks complete in one turn. Browser tests (`tests/test_ui_browser.py`, `@pytest.mark.browser`) are CI-only: verify frontend changes locally with the Node unit tests (`tests/test_batch_controller.py`, `tests/test_overlay_stack.py`, `tests/test_ui.py`) and leave browser runs to CI (do not search for local Chrome/Playwright binaries or spoof `CI` env vars).
 
 ### Commits
 
