@@ -29,9 +29,6 @@ let historyItems = [];
 let historyLoadId = 0;
 let inspectBg = "white";
 let safeFrameOn = false;
-let activeBatchCompareUid = null;
-let activeHistoryCompareRootId = null;
-let activeCompareMode = "batch";
 let activeCompareView = null;
 let activeDialogResolver = null;
 let activeDialogMode = "confirm";
@@ -1159,8 +1156,7 @@ function handleControllerChange(snapshot, event) {
     if (item) {
       patchCardElement(item, snapshot.generationDisabled);
       if (
-        activeCompareMode === "batch" &&
-        activeBatchCompareUid === item.uid &&
+        activeCompareView?.batchItemUid === item.uid &&
         item.status === "done"
       ) {
         if (event.detail.reason === "revision_selected") renderCompareModalForBatch(item);
@@ -1488,10 +1484,11 @@ function renderCompareRefinement() {
 
 function renderCompareModal({
   name, index, count, productImage, sourceUrl, revisions = [], onSelectRevision,
+  batchItemUid, historyRootId,
 }) {
   const parent = revisions.find((entry) => entry.id === productImage.parent_id);
   activeCompareView = {
-    productImage, sourceUrl, revisions, onSelectRevision, parent,
+    productImage, sourceUrl, revisions, onSelectRevision, parent, batchItemUid, historyRootId,
     rootId: BatchController.revisionRootId(productImage),
   };
   document.getElementById("modalTitle").textContent = `${name}（${index + 1}/${count}）`;
@@ -1508,7 +1505,7 @@ function renderCompareModal({
   dl.href = productImage.url;
   dl.download = BatchController.deriveExportFilename(productImage);
   document.getElementById("modalRevisionZipBtn").hidden =
-    activeCompareMode !== "history" || !productImage.filename;
+    !historyRootId || !productImage.filename;
   updateCompareNavigation(index, count);
 }
 
@@ -1521,20 +1518,22 @@ function updateCompareNavigation(index, count) {
   nextBtn.disabled = index < 0 || index >= count - 1;
 }
 
-function renderCompareModalForBatch(item) {
+function renderCompareModalForBatch(item, revisionId = item.activeRevisionId) {
   const completed = batchController.getCompletedItems();
-  activeBatchCompareUid = item.uid;
-  activeHistoryCompareRootId = null;
-  activeCompareMode = "batch";
+  const productImage = item.revisions.find((revision) => revision.id === revisionId) ?? item.result;
   renderCompareModal({
+    batchItemUid: item.uid,
     name: item.name,
     index: completed.findIndex((entry) => entry.uid === item.uid),
     count: completed.length,
-    productImage: item.result,
-    sourceUrl: BatchController.hasReadySourcePreview(item) ? item.previewUrl : item.result.source_url,
-    revisions: item.result.id ? item.revisions : [],
-    onSelectRevision: item.result.id
-      ? (revisionId) => batchController.selectRevision(item.uid, revisionId)
+    productImage,
+    sourceUrl: BatchController.hasReadySourcePreview(item) ? item.previewUrl : productImage.source_url,
+    revisions: productImage.id ? item.revisions : [],
+    onSelectRevision: productImage.id
+      ? (nextId) => {
+        if (nextId !== item.activeRevisionId) batchController.selectRevision(item.uid, nextId);
+        else if (nextId !== productImage.id) renderCompareModalForBatch(item);
+      }
       : undefined,
   });
 }
@@ -1580,16 +1579,15 @@ function handleCompareModalKeyDown(event) {
 function openCompareModal(uid) {
   const item = batchController.findItem(uid);
   if (item?.status !== "done" || !item.result) return;
-  const parentId = batchController.getRefinementParentId(item.revisions, item.activeRevisionId);
-  if (parentId !== item.activeRevisionId) batchController.selectRevision(uid, parentId);
-  renderCompareModalForBatch(item);
-  showCompareModal();
+  const parentId = batchController.getRetryParentId(item.revisions, item.activeRevisionId);
+  renderCompareModalForBatch(item, parentId);
+  if (!document.getElementById("compareModal").classList.contains("open")) showCompareModal();
 }
 
 function openHistoryPreviewModal(index) {
   const item = historyItems[index];
   if (!item) return;
-  const parentId = batchController.getRefinementParentId(item.revisions ?? [item], item.id);
+  const parentId = batchController.getRetryParentId(item.revisions ?? [item], item.id);
   renderCompareModalForHistory(item, parentId);
   showCompareModal();
 }
@@ -1598,10 +1596,8 @@ function renderCompareModalForHistory(item, revisionId) {
   const rootId = BatchController.revisionRootId(item);
   const revisions = item.revisions ?? [item];
   const productImage = revisions.find((entry) => entry.id === revisionId) ?? item;
-  activeCompareMode = "history";
-  activeBatchCompareUid = null;
-  activeHistoryCompareRootId = rootId;
   renderCompareModal({
+    historyRootId: rootId,
     name: item.orig_name,
     index: historyItems.findIndex((entry) => BatchController.revisionRootId(entry) === rootId),
     count: historyItems.length,
@@ -1650,14 +1646,14 @@ function showCompareModal() {
 }
 
 function stepCompareModal(delta) {
-  if (activeCompareMode === "history") {
-    const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === activeHistoryCompareRootId);
+  if (activeCompareView?.historyRootId) {
+    const index = historyItems.findIndex((item) => BatchController.revisionRootId(item) === activeCompareView.historyRootId);
     const next = index + delta;
     if (index >= 0 && next >= 0 && next < historyItems.length) openHistoryPreviewModal(next);
     return;
   }
   const list = batchController.getCompletedItems();
-  const idx = list.findIndex((entry) => entry.uid === activeBatchCompareUid);
+  const idx = list.findIndex((entry) => entry.uid === activeCompareView?.batchItemUid);
   const nextIdx = idx + delta;
   if (nextIdx >= 0 && nextIdx < list.length) openCompareModal(list[nextIdx].uid);
 }
@@ -1674,8 +1670,6 @@ function closeModal() {
   const modal = document.getElementById("compareModal");
   if (!modal.classList.contains("open")) return;
   modal.classList.remove("open");
-  activeBatchCompareUid = null;
-  activeHistoryCompareRootId = null;
   activeCompareView = null;
   renderComparePrompt();
   overlayStack.close("compare-modal");
@@ -1727,7 +1721,7 @@ function updateHistoryRevision(rootId, revision) {
   if (updated === historyItems) return;
   historyItems = updated;
   renderHistoryGrid();
-  if (activeCompareMode === "history" && activeHistoryCompareRootId === rootId) {
+  if (activeCompareView?.historyRootId === rootId) {
     renderCompareModalForHistory(findHistoryLineage(rootId), revision.id);
   } else {
     refreshHistoryCompare();
@@ -1735,8 +1729,8 @@ function updateHistoryRevision(rootId, revision) {
 }
 
 function refreshHistoryCompare() {
-  if (activeCompareMode !== "history" || !activeCompareView) return;
-  const group = findHistoryLineage(activeHistoryCompareRootId);
+  if (!activeCompareView?.historyRootId) return;
+  const group = findHistoryLineage(activeCompareView.historyRootId);
   updateCompareNavigation(historyItems.indexOf(group), historyItems.length);
   if (group) refreshCompareRevisions(group.revisions ?? [group]);
 }
@@ -1852,7 +1846,7 @@ function bindStudioEvents() {
     }
     void batchController.runRefinement(activeCompareView.productImage, {
       ...readRefinementValues(),
-      historyRevisions: activeCompareMode === "history" ? activeCompareView.revisions : undefined,
+      historyRevisions: activeCompareView.historyRootId ? activeCompareView.revisions : undefined,
     });
   });
   let isDraggingSlider = false;

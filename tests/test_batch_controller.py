@@ -189,7 +189,7 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
         await controller.runRefinement(root, options);
         return {
           inherited,
-          reopened: controller.getRefinementParentId(revisions, newest.id),
+          reopened: controller.getRetryParentId(revisions, newest.id),
           failed: controller.getRefinementForm(root, options),
           edited: controller.getRefinementForm(root, { ...options, quality: "medium" }).retrying,
           switched: controller.getRefinementForm(newest),

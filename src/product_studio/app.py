@@ -43,6 +43,7 @@ from product_studio.generation import (
     GenerationRequest,
     HttpxUpstreamImageTransport,
     ProductImageGenerator,
+    RefinementGuard,
     RefinementRequest,
     UpstreamImageTransport,
     load_gateway_config_from_env,
@@ -102,21 +103,25 @@ def get_upstream_transport(request: Request) -> UpstreamImageTransport:
     return cast(UpstreamImageTransport, request.app.state.upstream_transport)
 
 
+def get_refinement_guard(request: Request) -> RefinementGuard:
+    return cast(RefinementGuard, request.app.state.refinement_guard)
+
+
 def get_product_image_generator(
-    request: Request,
     image_store: Annotated[ProductImageStore, Depends(get_image_store)],
     ledger: Annotated[BalanceLedger, Depends(get_balance_ledger)],
     upstream_gate: Annotated[UpstreamGate, Depends(get_upstream_gate)],
     upstream_transport: Annotated[
         UpstreamImageTransport, Depends(get_upstream_transport)
     ],
+    refinement_guard: Annotated[RefinementGuard, Depends(get_refinement_guard)],
 ) -> ProductImageGenerator:
     return ProductImageGenerator(
         image_store=image_store,
         ledger=ledger,
         upstream_gate=upstream_gate,
         upstream_transport=upstream_transport,
-        refining_root_ids=cast(set[str], request.app.state.refining_root_ids),
+        refinement_guard=refinement_guard,
     )
 
 
@@ -413,7 +418,7 @@ def create_app(
     app.state.settings_store = resolved_settings_store
     app.state.upstream_gate = resolved_upstream_gate
     app.state.upstream_transport = resolved_upstream_transport
-    app.state.refining_root_ids = set()
+    app.state.refinement_guard = RefinementGuard()
     app.middleware("http")(basic_auth_middleware)
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     app.include_router(router)

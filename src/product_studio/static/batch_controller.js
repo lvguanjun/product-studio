@@ -931,10 +931,10 @@
       };
     }
 
-    function getRefinementParentId(revisions, defaultId) {
+    function getRetryParentId(revisions, defaultId) {
       const selected = revisions.find((revision) => revision.id === defaultId);
       const state = refinements.get(revisionRootId(selected));
-      const failedParentId = state?.refineOptions.parentId;
+      const failedParentId = state?.refineOptions?.parentId;
       return state?.refineError && revisions.some((revision) => revision.id === failedParentId)
         ? failedParentId
         : defaultId;
@@ -1535,7 +1535,7 @@
       selectRevision,
       syncHistoryLineages,
       getRefinementState,
-      getRefinementParentId,
+      getRetryParentId,
       getRefinementForm,
       runRefinement,
       addFiles,

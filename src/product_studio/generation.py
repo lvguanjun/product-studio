@@ -6,7 +6,8 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -305,6 +306,23 @@ class UpstreamGatewayError(GenerationError):
         super().__init__(status_code=status_code, detail=detail)
 
 
+class RefinementGuard:
+    def __init__(self) -> None:
+        self._root_ids: set[str] = set()
+
+    @contextmanager
+    def hold(self, root_id: str) -> Iterator[None]:
+        if root_id in self._root_ids:
+            raise GenerationError(
+                status_code=409, detail="该成品图已有微调正在进行，请稍后重试。"
+            )
+        self._root_ids.add(root_id)
+        try:
+            yield
+        finally:
+            self._root_ids.remove(root_id)
+
+
 @dataclass(frozen=True)
 class _ChargedGenerationOutcome:
     b64_image: str
@@ -374,16 +392,14 @@ class ProductImageGenerator:
         upstream_gate: UpstreamGate,
         upstream_transport: UpstreamImageTransport,
         config_loader: Callable[[], GatewayConfig] = load_gateway_config_from_env,
-        refining_root_ids: set[str] | None = None,
+        refinement_guard: RefinementGuard | None = None,
     ) -> None:
         self._image_store = image_store
         self._ledger = ledger
         self._upstream_gate = upstream_gate
         self._upstream_transport = upstream_transport
         self._config_loader = config_loader
-        self._refining_root_ids = (
-            refining_root_ids if refining_root_ids is not None else set()
-        )
+        self._refinement_guard = refinement_guard or RefinementGuard()
 
     async def generate(self, request: GenerationRequest) -> GenerationOutcome:
         config = self._configured_gateway()
@@ -428,15 +444,8 @@ class ProductImageGenerator:
         if parent is None:
             raise GenerationError(status_code=404, detail="未找到要微调的版本")
         root_id = str(parent.get("root_id") or parent_id)
-        if root_id in self._refining_root_ids:
-            raise GenerationError(
-                status_code=409, detail="该成品图已有微调正在进行，请稍后重试。"
-            )
-        self._refining_root_ids.add(root_id)
-        try:
+        with self._refinement_guard.hold(root_id):
             return await self._refine_revision(request, parent, root_id, started_at)
-        finally:
-            self._refining_root_ids.remove(root_id)
 
     async def _refine_revision(
         self,

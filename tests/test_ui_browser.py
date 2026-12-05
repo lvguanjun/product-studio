@@ -570,6 +570,63 @@ def test_batch_refinements_run_in_background_with_retry_and_no_overflow(
 
 @pytest.mark.browser
 @pytest.mark.node
+def test_reopening_batch_retry_keeps_the_active_export_revision(tmp_path: Path) -> None:
+    chrome_bin = _find_chrome_binary()
+    if chrome_bin is None or shutil.which("node") is None:
+        pytest.skip("Headless Chrome or Node.js not available in this environment")
+
+    result = _run_chrome_probe(
+        chrome_bin,
+        STATIC_DIR,
+        _make_mock_config(),
+        tmp_path / "chrome-batch-reopen-retry",
+        BATCH_REFINEMENT_PROBE
+        + r"""
+      const root = product("mug.gif");
+      const newer = product("mug-edit", root.id, root.id);
+      let failRefinement;
+      window.__testFetchOverride = (url) => {
+        if (url === "/api/generate") return Response.json(root);
+        if (url.startsWith("/api/history")) {
+          return Response.json({ items: [{ ...newer, revisions: [root, newer] }] });
+        }
+        if (url === "/api/refine") return new Promise((resolve) => { failRefinement = resolve; });
+        return null;
+      };
+      await addBatch("mug.gif");
+      byId("tabHistory").click();
+      await waitFor(() => document.querySelector("#historyGrid .history-card"));
+      byId("tabBatch").click();
+      const open = () => document.querySelector("#cardGrid .img-pane-trigger").click();
+      const cardExport = () => document.querySelector("#cardGrid a[download]").href;
+      const version = (id) => byId("compareRevisionStrip").querySelector(`[data-revision-id="${id}"]`);
+      const instruction = byId("refinementInstruction");
+      const submit = byId("submitRefinement");
+      open();
+      instruction.value = "Restore badge";
+      submit.click();
+      await waitFor(() => failRefinement);
+      version(newer.id).click();
+      failRefinement(Response.json({ detail: "Try again" }, { status: 409 }));
+      await waitFor(() => !submit.disabled);
+      byId("closeModalBtn").click();
+      open();
+      const restoredRetry = version(root.id).getAttribute("aria-pressed") === "true" &&
+        instruction.value === "Restore badge" && submit.textContent === "重试微调";
+      const exportDuringRetry = cardExport();
+      version(newer.id).click();
+      const selectingActiveStillChangesPreview = version(newer.id).getAttribute("aria-pressed") === "true";
+      byId("closeModalBtn").click();
+      return { restoredRetry, exportDuringRetry, selectingActiveStillChangesPreview, after: cardExport(), expected: newer.url };
+        """,
+    )
+    assert result["restoredRetry"]
+    assert result["selectingActiveStillChangesPreview"]
+    assert result["exportDuringRetry"] == result["after"] == result["expected"]
+
+
+@pytest.mark.browser
+@pytest.mark.node
 @pytest.mark.parametrize("mobile", [False, True], ids=["desktop", "mobile"])
 def test_history_refinement_refreshes_lineages_and_isolates_batch_export(
     tmp_path: Path, mobile: bool
