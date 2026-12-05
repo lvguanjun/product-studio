@@ -193,9 +193,13 @@ def _sanitize_source_stem(orig_name: str | None) -> str:
     return safe_stem
 
 
-def _resolve_contained_file(directory: Path, filename: str) -> Path | None:
+def _resolve_contained_file(
+    directory: Path, filename: str, *, reject_symlink_directory: bool = False
+) -> Path | None:
     candidate = directory / filename
     try:
+        if reject_symlink_directory and directory.is_symlink():
+            return None
         if candidate.is_symlink():
             return None
         resolved = candidate.resolve(strict=True)
@@ -337,14 +341,15 @@ class ProductImageStore:
         return record
 
     def resolve_raw_image(self, item_id: str) -> Path | None:
-        raw_dir = self._output_dir / ".raw"
-        if not REVISION_ID_RE.fullmatch(item_id) or raw_dir.is_symlink():
+        if not REVISION_ID_RE.fullmatch(item_id):
             return None
-        return _resolve_contained_file(raw_dir, f"{item_id}.png")
+        return _resolve_contained_file(
+            self._output_dir / ".raw", f"{item_id}.png", reject_symlink_directory=True
+        )
 
     def _retain_source_image(self, filename: str, image_bytes: bytes) -> None:
         source_path = self._source_image_path(filename)
-        if source_path is None:
+        if source_path is None or source_path.parent.is_symlink():
             raise OSError("Invalid Source Image path")
         if self.resolve_source_image(filename) is not None:
             return
@@ -358,15 +363,14 @@ class ProductImageStore:
         source_path = self._source_image_path(filename)
         if source_path is None:
             return None
-        return _resolve_contained_file(source_path.parent, source_path.name)
+        return _resolve_contained_file(
+            source_path.parent, source_path.name, reject_symlink_directory=True
+        )
 
     def _source_image_path(self, filename: str) -> Path | None:
         if not SOURCE_FILENAME_RE.fullmatch(filename):
             return None
-        sources_dir = self._output_dir / ".sources"
-        if sources_dir.is_symlink():
-            return None
-        return sources_dir / filename
+        return self._output_dir / ".sources" / filename
 
     def resolve_product_image(self, filename: str) -> ResolvedProductImage | None:
         if (

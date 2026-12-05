@@ -18,6 +18,7 @@ CostSource = Literal["usage", "fallback"]
 DEFAULT_MODEL_ID: ModelId = "gpt-image-2.5-sunburst"
 FALLBACK_IMAGE_COST_USD = 0.04
 TOKENS_PER_MILLION = 1_000_000.0
+_MAX_TOKEN_COUNT = (1 << 63) - 1
 
 
 @dataclass(frozen=True)
@@ -125,30 +126,39 @@ def get_model_pricing(model_id: str) -> ModelTokenPricing | None:
     return spec.pricing if spec is not None else None
 
 
-def _safe_non_negative_int(value: Any) -> int:
+def _parse_token_count_for_pricing(value: Any) -> int | None:
     if isinstance(value, bool):
-        return 0
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
     try:
         parsed = int(value)
-        return max(0, parsed) if math.isfinite(parsed) else 0
-    except (TypeError, ValueError, OverflowError):
+    except OverflowError:
+        return None
+    except (TypeError, ValueError):
         return 0
+    if abs(parsed) > _MAX_TOKEN_COUNT:
+        return None
+    return max(0, parsed)
 
 
 def _extract_token_pair(
     usage: Mapping[str, object],
     details_key: str,
     total_key: str,
-) -> tuple[int, int]:
+) -> tuple[int, int] | None:
     details = usage.get(details_key)
     if isinstance(details, Mapping) and (
         "image_tokens" in details or "text_tokens" in details
     ):
-        return (
-            _safe_non_negative_int(details.get("image_tokens")),
-            _safe_non_negative_int(details.get("text_tokens")),
-        )
-    return _safe_non_negative_int(usage.get(total_key)), 0
+        image_tokens = _parse_token_count_for_pricing(details.get("image_tokens"))
+        text_tokens = _parse_token_count_for_pricing(details.get("text_tokens"))
+    else:
+        image_tokens = _parse_token_count_for_pricing(usage.get(total_key))
+        text_tokens = 0
+    if image_tokens is None or text_tokens is None:
+        return None
+    return image_tokens, text_tokens
 
 
 def calculate_generation_cost(
@@ -159,12 +169,12 @@ def calculate_generation_cost(
     if pricing is None or not isinstance(usage, Mapping) or not usage:
         return FALLBACK_IMAGE_COST_USD, "fallback"
 
-    input_image_tokens, input_text_tokens = _extract_token_pair(
-        usage, "input_tokens_details", "input_tokens"
-    )
-    output_image_tokens, output_text_tokens = _extract_token_pair(
-        usage, "output_tokens_details", "output_tokens"
-    )
+    input_tokens = _extract_token_pair(usage, "input_tokens_details", "input_tokens")
+    output_tokens = _extract_token_pair(usage, "output_tokens_details", "output_tokens")
+    if input_tokens is None or output_tokens is None:
+        return FALLBACK_IMAGE_COST_USD, "fallback"
+    input_image_tokens, input_text_tokens = input_tokens
+    output_image_tokens, output_text_tokens = output_tokens
 
     total_counted = (
         input_image_tokens
@@ -181,8 +191,6 @@ def calculate_generation_cost(
         + output_text_tokens * pricing.output_text_per_million
         + output_image_tokens * pricing.output_image_per_million
     ) / TOKENS_PER_MILLION
-    if not math.isfinite(cost_usd):
-        return FALLBACK_IMAGE_COST_USD, "fallback"
     return round(cost_usd, 6), "usage"
 
 

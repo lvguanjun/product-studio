@@ -111,18 +111,33 @@ def test_every_catalog_model_calculates_usage_based_cost() -> None:
 
 @pytest.mark.parametrize(
     "tokens",
-    [True, False, float("inf"), float("-inf"), float("nan"), 10**400, 1e308],
-    ids=["true", "false", "inf", "negative-inf", "nan", "oversized-int", "huge-float"],
+    [True, False, float("inf"), float("-inf"), float("nan"), 10**400, 1e300, 1e308],
+    ids=[
+        "true",
+        "false",
+        "inf",
+        "negative-inf",
+        "nan",
+        "oversized-int",
+        "oversized-float",
+        "overflowing-float",
+    ],
 )
 def test_invalid_token_counts_fall_back_to_flat_pricing(tokens: int | float) -> None:
     assert calculate_generation_cost(DEFAULT_MODEL_ID, {"output_tokens": tokens}) == (
         0.04,
         "fallback",
     )
+    assert calculate_generation_cost(
+        DEFAULT_MODEL_ID, {"input_tokens": 1000, "output_tokens": tokens}
+    ) == (0.04, "fallback")
     assert resolve_record_cost(
         {
             "model": DEFAULT_MODEL_ID,
-            "usage": {"output_tokens_details": {"image_tokens": tokens}},
+            "usage": {
+                "input_tokens": 1000,
+                "output_tokens_details": {"image_tokens": tokens},
+            },
         }
     ) == (0.04, "fallback")
 

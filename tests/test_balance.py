@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -190,36 +191,59 @@ def test_non_finite_env_floats_fall_back_to_defaults(
     assert cfg.used_offset_usd == 0.0
 
 
+_RECOVERY_CHARGE_TIMESTAMP = int(datetime(2026, 11, 20, 10, 0, tzinfo=UTC).timestamp())
+
+
+def _partially_corrupt_bucket(invalid_fields: Mapping[str, object] | None) -> str:
+    valid_entry = {
+        "item_id": "charged_without_sidecar",
+        "model": "gpt-image-2.5-sunburst",
+        "cost_usd": 0.25,
+        "cost_source": "usage",
+        "created_at": _RECOVERY_CHARGE_TIMESTAMP,
+    }
+    invalid_entry = (
+        None if invalid_fields is None else {**valid_entry, **invalid_fields}
+    )
+    return json.dumps({"entries": [valid_entry, invalid_entry, valid_entry]})
+
+
 @pytest.mark.parametrize(
-    "corruption",
+    ("bucket_contents", "request_count", "tracked_used_usd"),
     [
-        pytest.param("json", id="bad-json"),
-        pytest.param("non-list", id="non-list-entries"),
-        pytest.param(None, id="null-entry"),
-        pytest.param({"cost_usd": "invalid"}, id="non-numeric-cost"),
-        pytest.param({"cost_usd": True}, id="boolean-cost"),
-        pytest.param({"cost_usd": -0.01}, id="negative-cost"),
-        pytest.param({"cost_usd": float("inf")}, id="non-finite-cost"),
-        pytest.param({"cost_usd": 10**400}, id="overflowing-cost"),
-        pytest.param({"item_id": 42}, id="invalid-item-id"),
-        pytest.param({"model": None}, id="invalid-model"),
-        pytest.param({"cost_source": "unknown"}, id="invalid-cost-source"),
-        pytest.param({"created_at": False}, id="invalid-timestamp"),
+        pytest.param("{corrupt json", 1, 0.05, id="bad-json"),
+        pytest.param('{"entries": {}}', 1, 0.05, id="non-list-entries"),
+        *(
+            pytest.param(_partially_corrupt_bucket(invalid_fields), 2, 0.30, id=label)
+            for label, invalid_fields in (
+                ("null-entry", None),
+                ("non-numeric-cost", {"cost_usd": "invalid"}),
+                ("boolean-cost", {"cost_usd": True}),
+                ("negative-cost", {"cost_usd": -0.01}),
+                ("non-finite-cost", {"cost_usd": float("inf")}),
+                ("overflowing-cost", {"cost_usd": 10**400}),
+                ("invalid-item-id", {"item_id": 42}),
+                ("invalid-model", {"model": None}),
+                ("invalid-cost-source", {"cost_source": "unknown"}),
+                ("invalid-timestamp", {"created_at": False}),
+            )
+        ),
     ],
 )
 def test_ledger_recovery_preserves_valid_charges_and_backfills_legacy_records(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
-    corruption: dict[str, object] | str | None,
+    bucket_contents: str,
+    request_count: int,
+    tracked_used_usd: float,
 ) -> None:
-    nov_ts = int(datetime(2026, 11, 20, 10, 0, tzinfo=UTC).timestamp())
     (tmp_path / "legacy_item.json").write_text(
         json.dumps(
             {
                 "id": "legacy_item",
                 "model": "gpt-image-2.5-sunburst",
                 "cost_usd": 0.05,
-                "created_at": nov_ts,
+                "created_at": _RECOVERY_CHARGE_TIMESTAMP,
             }
         ),
         encoding="utf-8",
@@ -229,32 +253,13 @@ def test_ledger_recovery_preserves_valid_charges_and_backfills_legacy_records(
     ledger_dir = tmp_path / ".balance"
     ledger_dir.mkdir(parents=True, exist_ok=True)
     bucket_path = ledger_dir / f"{fp}_2026-11.json"
-    if isinstance(corruption, str):
-        contents = "{corrupt json" if corruption == "json" else '{"entries": {}}'
-        bucket_path.write_text(contents, encoding="utf-8")
-    else:
-        valid_entry = {
-            "item_id": "charged_without_sidecar",
-            "model": "gpt-image-2.5-sunburst",
-            "cost_usd": 0.25,
-            "cost_source": "usage",
-            "created_at": nov_ts,
-        }
-        invalid_entry = None if corruption is None else {**valid_entry, **corruption}
-        bucket_path.write_text(
-            json.dumps({"entries": [valid_entry, invalid_entry, valid_entry]}),
-            encoding="utf-8",
-        )
+    bucket_path.write_text(bucket_contents, encoding="utf-8")
 
     now = datetime(2026, 11, 26, 10, 0, tzinfo=UTC)
     ledger = BalanceLedger(tmp_path, config_loader=BalanceConfig, now_fn=lambda: now)
     status = ledger.get_status(key)
-    if isinstance(corruption, str):
-        assert status["request_count"] == 1
-        assert status["tracked_used_usd"] == 0.05
-    else:
-        assert status["request_count"] == 2
-        assert status["tracked_used_usd"] == 0.30
+    assert status["request_count"] == request_count
+    assert status["tracked_used_usd"] == tracked_used_usd
     assert ledger.get_status(key) == status
     assert "Rebuilding balance ledger" in caplog.text
     assert "2026-11" in caplog.text

@@ -336,6 +336,35 @@ def test_raw_revision_resolution_warns_only_on_unexpected_failures(
         ]
 
 
+@pytest.mark.parametrize("directory_name", [".raw", ".sources"])
+def test_retained_image_resolution_warns_when_directory_check_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    directory_name: str,
+) -> None:
+    directory = tmp_path / directory_name
+    is_symlink = Path.is_symlink
+
+    def check_symlink(path: Path) -> bool:
+        if path == directory:
+            raise PermissionError("unreadable parent")
+        return is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", check_symlink)
+    store = ProductImageStore(tmp_path)
+    if directory_name == ".raw":
+        assert store.resolve_raw_image("a" * 12) is None
+    else:
+        assert store.resolve_source_image(f"{'a' * 64}.jpg") is None
+    assert any(
+        record.levelno == logging.WARNING
+        and str(directory) in record.getMessage()
+        and "PermissionError" in record.getMessage()
+        for record in caplog.records
+    )
+
+
 @pytest.mark.parametrize("stored_cost", [True, False, "invalid", None])
 @pytest.mark.parametrize(
     ("usage", "expected_cost", "expected_source"),
