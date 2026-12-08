@@ -1,6 +1,6 @@
 # Coding Standards
 
-Judgement-call standards for review and UI changes. Tooling (`./scripts/check.sh`) enforces Python lint/format/types, JS syntax, glossary copy checks, and headless Chrome layout invariants; this file covers what automated checks cannot.
+Judgement-call standards for review and UI changes. Automated enforcement is defined by `./scripts/check.sh`; this file covers what automated checks cannot.
 
 ## Frontend Overlays & Stacking
 
