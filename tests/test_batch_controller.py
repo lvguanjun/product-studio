@@ -234,6 +234,24 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
 
 
 @pytest.mark.node
+def test_refinement_instruction_length_warning_matches_textarea_length() -> None:
+    result = _run_node(
+        """
+        return [
+          "修".repeat(1799),
+          " " + "修".repeat(1797) + "📦",
+          "修".repeat(2000),
+          "",
+        ].map((editInstruction) =>
+          bc.formatRefinementInstructionLengthWarning(editInstruction, 2000)
+        );
+        """
+    )
+
+    assert result == ["", "1800 / 2000", "2000 / 2000", ""]
+
+
+@pytest.mark.node
 def test_exports_use_active_revisions_at_the_start_of_export() -> None:
     result = _run_node(
         """
@@ -486,13 +504,14 @@ def test_pure_toolbar_prompt_dock_drawer_and_cost_derivations() -> None:
     assert result["disabledToolbar"]["exportButton"]["variant"] == "primary"
     assert result["promptClean"] == {
         "isModified": False,
-        "charCount": 21,
         "summaryPresetName": "速卖通白底主图",
         "toggleActionLabel": "展开",
     }
-    assert result["promptDirty"]["isModified"] is True
-    assert result["promptDirty"]["summaryPresetName"] == "自定义提示词"
-    assert result["promptDirty"]["toggleActionLabel"] == "收起"
+    assert result["promptDirty"] == {
+        "isModified": True,
+        "summaryPresetName": "自定义提示词",
+        "toggleActionLabel": "收起",
+    }
     assert result["dockEmpty"] == {"visible": False}
     assert result["dockBatch"] == {"visible": True}
     assert result["dockHistory"] == {"visible": False}

@@ -158,15 +158,18 @@
     presetPrompt = "",
     presetName = "",
   } = {}) {
-    const rawText = String(currentText || "");
-    const isModified = isPromptModified(rawText, presetPrompt);
+    const isModified = isPromptModified(currentText, presetPrompt);
     const trimmedName = String(presetName || "").trim();
     return {
       isModified,
-      charCount: rawText.length,
       summaryPresetName: trimmedName || "自定义提示词",
       toggleActionLabel: isOpen ? "收起" : "展开",
     };
+  }
+
+  function formatRefinementInstructionLengthWarning(editInstruction, maxLength) {
+    const length = editInstruction.length;
+    return length >= maxLength - 200 ? `${length} / ${maxLength}` : "";
   }
 
   function computeMobileDockState({ activeTab = "batch", batchCount = 0 } = {}) {
@@ -1565,6 +1568,7 @@
     computeToolbarState,
     isPromptModified,
     computePromptDisclosureState,
+    formatRefinementInstructionLengthWarning,
     computeMobileDockState,
     formatUsd,
     formatCompactBalanceLabel,

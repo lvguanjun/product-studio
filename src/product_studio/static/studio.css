@@ -691,13 +691,6 @@ main {
   flex-wrap: wrap;
 }
 
-.prompt-char-count {
-  font-size: 11px;
-  color: var(--text-3);
-  padding-right: 4px;
-  font-variant-numeric: tabular-nums;
-}
-
 .prompt-editor-shell textarea {
   display: block;
   width: 100%;
@@ -1826,6 +1819,12 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
 
 .compare-refinement p.error-msg {
   color: var(--danger);
+}
+
+#refinementInstructionLengthWarning {
+  color: var(--warn);
+  font-size: 12px;
+  text-align: right;
 }
 
 .slider-stage {

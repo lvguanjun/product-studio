@@ -718,7 +718,6 @@ function syncPromptEditorState() {
     presetPrompt: activePreset ? activePreset.prompt : "",
     presetName: activePreset ? activePreset.name : "",
   });
-  document.getElementById("promptCharCount").textContent = `${disclosureState.charCount} 字符`;
   document.getElementById("promptSummaryPreset").textContent = disclosureState.summaryPresetName;
   document.getElementById("promptDisclosureAction").textContent = disclosureState.toggleActionLabel;
   document.getElementById("promptModifiedBadge").hidden = !disclosureState.isModified;
@@ -1421,11 +1420,18 @@ function setRefinementParametersExpanded(expanded) {
 }
 
 function renderRefinementStatus() {
+  const values = readRefinementValues();
   const { refining, refineError, retrying, parametersModified } = batchController.getRefinementForm(
-    activeCompareView.productImage, readRefinementValues()
+    activeCompareView.productImage, values
   );
+  const instruction = document.getElementById("refinementInstruction");
+  const lengthWarning = document.getElementById("refinementInstructionLengthWarning");
+  lengthWarning.textContent = BatchController.formatRefinementInstructionLengthWarning(
+    values.edit_instruction, instruction.maxLength
+  );
+  lengthWarning.hidden = !lengthWarning.textContent;
   document.getElementById("refinementParametersModified").hidden = !parametersModified;
-  document.getElementById("refinementInstruction").readOnly = refining;
+  instruction.readOnly = refining;
   document.getElementById("refinementModel").disabled = refining;
   document.getElementById("refinementQuality").disabled = refining;
   updateRefinementSubmit();
@@ -1876,6 +1882,7 @@ function bindStudioEvents() {
     event.preventDefault();
     if (!instruction.value.trim()) {
       instruction.value = "";
+      renderRefinementStatus();
       instruction.reportValidity();
       return;
     }

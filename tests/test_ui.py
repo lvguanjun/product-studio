@@ -232,6 +232,15 @@ def test_progressive_prompt_disclosure_and_responsive_shell_markup(
     assert "promptDisclosureToggle" in by_id
     assert "promptEditorBody" in by_id
     assert "promptSummaryPreset" in by_id
+    assert "hidden" in by_id["promptModifiedBadge"][1]
+    assert "promptCharCount" not in by_id
+    assert "maxlength" not in by_id["promptInput"][1]
+    assert "promptCharCount" not in (STATIC_DIR / "studio.js").read_text(
+        encoding="utf-8"
+    )
+    assert ".prompt-char-count" not in (STATIC_DIR / "studio.css").read_text(
+        encoding="utf-8"
+    )
     assert "hidden" in by_id["promptEditorBody"][1]
     assert by_id["promptDisclosureToggle"][1].get("aria-expanded") == "false"
 
@@ -255,6 +264,29 @@ def test_progressive_prompt_disclosure_and_responsive_shell_markup(
         in html
     )
     assert "速卖通白底主图（推荐）" not in html
+
+
+def test_refinement_instruction_has_a_hidden_length_warning(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    _, parser = _parse_index_html(ui_client, auth_headers)
+    by_id = {elem_id: (tag, attrs) for elem_id, tag, attrs in parser.elements}
+    tag, instruction = by_id["refinementInstruction"]
+    assert tag == "textarea"
+    assert instruction["maxlength"] == "2000"
+    assert "required" in instruction
+    warning_id = "refinementInstructionLengthWarning"
+    assert instruction.get("aria-describedby") == warning_id
+    assert "hidden" in by_id[warning_id][1]
+    ids = list(by_id)
+    assert ids[ids.index("refinementInstruction") + 1] == warning_id
+
+    script = (STATIC_DIR / "studio.js").read_text(encoding="utf-8")
+    assert 'compareForm.addEventListener("input", renderRefinementStatus);' in script
+    assert f'document.getElementById("{warning_id}")' in script
+    assert re.search(
+        r"\.value = edit_instruction;[^}]*renderRefinementStatus\(\)", script
+    )
 
 
 def test_file_input_accept_and_copy_include_heic(
