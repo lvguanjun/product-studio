@@ -234,7 +234,7 @@ def test_refinement_form_restores_failed_parent_and_overrides() -> None:
 
 
 @pytest.mark.node
-def test_refinement_instruction_length_warning_matches_textarea_length() -> None:
+def test_edit_instruction_length_warning_matches_textarea_length() -> None:
     result = _run_node(
         """
         return [
@@ -243,7 +243,7 @@ def test_refinement_instruction_length_warning_matches_textarea_length() -> None
           "修".repeat(2000),
           "",
         ].map((editInstruction) =>
-          bc.formatRefinementInstructionLengthWarning(editInstruction, 2000)
+          bc.formatEditInstructionLengthWarning(editInstruction, 2000)
         );
         """
     )

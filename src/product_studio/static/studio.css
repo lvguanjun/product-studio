@@ -1821,7 +1821,7 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
   color: var(--danger);
 }
 
-#refinementInstructionLengthWarning {
+#editInstructionLengthWarning {
   color: var(--warn);
   font-size: 12px;
   text-align: right;

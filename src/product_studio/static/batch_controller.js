@@ -167,7 +167,7 @@
     };
   }
 
-  function formatRefinementInstructionLengthWarning(editInstruction, maxLength) {
+  function formatEditInstructionLengthWarning(editInstruction, maxLength) {
     const length = editInstruction.length;
     return length >= maxLength - 200 ? `${length} / ${maxLength}` : "";
   }
@@ -1568,7 +1568,7 @@
     computeToolbarState,
     isPromptModified,
     computePromptDisclosureState,
-    formatRefinementInstructionLengthWarning,
+    formatEditInstructionLengthWarning,
     computeMobileDockState,
     formatUsd,
     formatCompactBalanceLabel,

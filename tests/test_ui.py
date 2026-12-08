@@ -18,6 +18,10 @@ class _IdOrderParser(HTMLParser):
         self.elements: list[tuple[str, str, dict[str, str | None]]] = []
         self.tags: list[tuple[str, dict[str, str | None]]] = []
 
+    @property
+    def elements_by_id(self) -> dict[str, tuple[str, dict[str, str | None]]]:
+        return {elem_id: (tag, attrs) for elem_id, tag, attrs in self.elements}
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
         self.tags.append((tag, attr_map))
@@ -219,7 +223,7 @@ def test_progressive_prompt_disclosure_and_responsive_shell_markup(
     ui_client: TestClient, auth_headers: dict[str, str]
 ) -> None:
     html, parser = _parse_index_html(ui_client, auth_headers)
-    by_id = {elem_id: (tag, attrs) for elem_id, tag, attrs in parser.elements}
+    by_id = parser.elements_by_id
 
     viewport_metas = [
         attrs.get("content") or ""
@@ -266,16 +270,16 @@ def test_progressive_prompt_disclosure_and_responsive_shell_markup(
     assert "速卖通白底主图（推荐）" not in html
 
 
-def test_refinement_instruction_has_a_hidden_length_warning(
+def test_edit_instruction_has_a_hidden_length_warning(
     ui_client: TestClient, auth_headers: dict[str, str]
 ) -> None:
     _, parser = _parse_index_html(ui_client, auth_headers)
-    by_id = {elem_id: (tag, attrs) for elem_id, tag, attrs in parser.elements}
+    by_id = parser.elements_by_id
     tag, instruction = by_id["refinementInstruction"]
     assert tag == "textarea"
     assert instruction["maxlength"] == "2000"
     assert "required" in instruction
-    warning_id = "refinementInstructionLengthWarning"
+    warning_id = "editInstructionLengthWarning"
     assert instruction.get("aria-describedby") == warning_id
     assert "hidden" in by_id[warning_id][1]
     ids = list(by_id)

@@ -1425,8 +1425,8 @@ function renderRefinementStatus() {
     activeCompareView.productImage, values
   );
   const instruction = document.getElementById("refinementInstruction");
-  const lengthWarning = document.getElementById("refinementInstructionLengthWarning");
-  lengthWarning.textContent = BatchController.formatRefinementInstructionLengthWarning(
+  const lengthWarning = document.getElementById("editInstructionLengthWarning");
+  lengthWarning.textContent = BatchController.formatEditInstructionLengthWarning(
     values.edit_instruction, instruction.maxLength
   );
   lengthWarning.hidden = !lengthWarning.textContent;
