@@ -682,8 +682,14 @@ def test_batch_compare_opens_refinement_and_switches_branched_revisions(
       const viewer = byId("modalPromptViewer");
       const collapsed = !viewer.open;
       viewer.querySelector("summary").click();
-      byId("modalCopyPromptBtn").click();
-      await waitFor(() => !!copied);
+      const fullViewer = byId("modalFullPromptViewer");
+      const fullPromptCollapsed = !fullViewer.hidden && !fullViewer.open;
+      byId("modalCopyEditInstructionBtn").click();
+      await waitFor(() => copied === "Keep box");
+      const copiedInstruction = copied;
+      fullViewer.querySelector("summary").click();
+      byId("modalCopyFullPromptBtn").click();
+      await waitFor(() => copied !== copiedInstruction);
       await waitFor(() => historyRequests.length === 2);
       historyRequests[1](Response.json({ items: [{ ...product("edit-2"), orig_name: "最新版本" }] }));
       await waitFor(() => byId("historyGrid").textContent.includes("最新版本"));
@@ -695,7 +701,7 @@ def test_batch_compare_opens_refinement_and_switches_branched_revisions(
       byId("closeModalBtn").click();
       return {
         requests, inherited, switchedDownload, sourceByDefault, comparesActualParent, backToSource,
-        collapsed, copied, historyShowsLatestRefresh, versions: Array.from(strip.querySelectorAll("button"),
+        collapsed, fullPromptCollapsed, copiedInstruction, copied, historyShowsLatestRefresh, versions: Array.from(strip.querySelectorAll("button"),
           (button) => button.textContent), origin: byId("compareRevisionOrigin").textContent,
         instruction: editInstruction,
         cardDownload: [cardDownload.href, cardDownload.download],
@@ -729,6 +735,8 @@ def test_batch_compare_opens_refinement_and_switches_branched_revisions(
         "comparesActualParent": True,
         "backToSource": True,
         "collapsed": True,
+        "fullPromptCollapsed": True,
+        "copiedInstruction": "Keep box",
         "copied": "Full prompt\nexact  spacing <b>badge</b>",
         "historyShowsLatestRefresh": True,
         "versions": ["v1", "v2", "v3"],

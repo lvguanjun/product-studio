@@ -1926,6 +1926,27 @@ body[data-inspect-bg="dark"] .img-pane.result-pane .placeholder-state {
   font: inherit;
 }
 
+.modal-prompt-section {
+  margin-top: 10px;
+}
+
+.modal-prompt-heading {
+  display: block;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.modal-full-prompt-viewer {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+
+.modal-full-prompt-viewer summary {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
 .modal-foot-row {
   padding: 12px 18px;
   border-top: 1px solid var(--border);

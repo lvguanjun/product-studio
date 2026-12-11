@@ -1372,13 +1372,17 @@ function renderCompareSource(sourceUrl) {
 
 function renderComparePrompt({ prompt, edit_instruction } = {}) {
   const viewer = document.getElementById("modalPromptViewer");
-  const hasPrompt = typeof prompt === "string" && prompt.length > 0;
+  const fullViewer = document.getElementById("modalFullPromptViewer");
+  const state = BatchController.computeComparePromptState({ prompt, edit_instruction });
   viewer.open = false;
-  viewer.hidden = !hasPrompt && !edit_instruction;
-  document.getElementById("modalEditInstruction").hidden = !edit_instruction;
-  document.getElementById("modalEditInstructionText").textContent = edit_instruction || "";
-  document.getElementById("modalPromptText").textContent = hasPrompt ? prompt : "";
-  document.getElementById("modalCopyPromptBtn").hidden = !hasPrompt;
+  viewer.hidden = !state.visible;
+  fullViewer.open = false;
+  fullViewer.hidden = !state.showFullPromptDisclosure;
+  document.getElementById("modalEditInstruction").hidden = !state.showEditInstruction;
+  document.getElementById("modalEditInstructionText").textContent = state.editInstructionText;
+  document.getElementById("modalInitialPrompt").hidden = !state.showInitialPrompt;
+  document.getElementById("modalPromptText").textContent = state.showInitialPrompt ? state.promptText : "";
+  document.getElementById("modalFullPromptText").textContent = state.showFullPromptDisclosure ? state.promptText : "";
 }
 
 function renderCompareReference(reference) {
@@ -1565,18 +1569,18 @@ function copyPromptWithSelection(promptElement) {
   }
 }
 
-async function copyComparePrompt() {
-  const promptElement = document.getElementById("modalPromptText");
-  if (!promptElement.textContent) return;
+async function copyComparePrompt(elementId = "modalPromptText", label = "提示词") {
+  const promptElement = document.getElementById(elementId);
+  if (!promptElement || !promptElement.textContent) return;
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(promptElement.textContent);
     } else if (!copyPromptWithSelection(promptElement)) {
       throw new Error("Copy unavailable");
     }
-    showToast("已复制提示词");
+    showToast(`已复制${label}`);
   } catch {
-    showToast("无法自动复制，请选择提示词文字手动复制");
+    showToast(`无法自动复制，请选择${label}文字手动复制`);
   }
 }
 

@@ -252,6 +252,64 @@ def test_edit_instruction_length_warning_matches_textarea_length() -> None:
 
 
 @pytest.mark.node
+def test_compare_prompt_state_separates_edit_instruction_from_full_upstream_prompt() -> (
+    None
+):
+    result = _run_node(
+        """
+        return {
+          initial: bc.computeComparePromptState({
+            prompt: "Isolate the product on pure white.",
+          }),
+          refinement: bc.computeComparePromptState({
+            edit_instruction: "恢复包装上的标签",
+            prompt: "Image 1 ... Current Edit Instruction:\\n恢复包装上的标签",
+          }),
+          instructionOnly: bc.computeComparePromptState({
+            edit_instruction: "恢复包装上的标签",
+          }),
+          empty: bc.computeComparePromptState({}),
+        };
+        """
+    )
+
+    assert result == {
+        "initial": {
+            "visible": True,
+            "showEditInstruction": False,
+            "editInstructionText": "",
+            "showInitialPrompt": True,
+            "showFullPromptDisclosure": False,
+            "promptText": "Isolate the product on pure white.",
+        },
+        "refinement": {
+            "visible": True,
+            "showEditInstruction": True,
+            "editInstructionText": "恢复包装上的标签",
+            "showInitialPrompt": False,
+            "showFullPromptDisclosure": True,
+            "promptText": "Image 1 ... Current Edit Instruction:\n恢复包装上的标签",
+        },
+        "instructionOnly": {
+            "visible": True,
+            "showEditInstruction": True,
+            "editInstructionText": "恢复包装上的标签",
+            "showInitialPrompt": False,
+            "showFullPromptDisclosure": False,
+            "promptText": "",
+        },
+        "empty": {
+            "visible": False,
+            "showEditInstruction": False,
+            "editInstructionText": "",
+            "showInitialPrompt": False,
+            "showFullPromptDisclosure": False,
+            "promptText": "",
+        },
+    }
+
+
+@pytest.mark.node
 def test_exports_use_active_revisions_at_the_start_of_export() -> None:
     result = _run_node(
         """

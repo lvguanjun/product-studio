@@ -293,6 +293,43 @@ def test_edit_instruction_has_a_hidden_length_warning(
     )
 
 
+def test_compare_prompt_viewer_separates_edit_instruction_and_collapsible_full_prompt(
+    ui_client: TestClient, auth_headers: dict[str, str]
+) -> None:
+    html, parser = _parse_index_html(ui_client, auth_headers)
+    by_id = parser.elements_by_id
+    ids = list(by_id)
+
+    for required_id in (
+        "modalPromptViewer",
+        "modalEditInstruction",
+        "modalEditInstructionText",
+        "modalCopyEditInstructionBtn",
+        "modalInitialPrompt",
+        "modalPromptText",
+        "modalCopyPromptBtn",
+        "modalFullPromptViewer",
+        "modalFullPromptText",
+        "modalCopyFullPromptBtn",
+    ):
+        assert required_id in by_id, f"Missing element #{required_id}"
+
+    assert by_id["modalFullPromptViewer"][0] == "details"
+    assert "hidden" in by_id["modalFullPromptViewer"][1]
+    assert "open" not in by_id["modalFullPromptViewer"][1]
+    assert ids.index("modalEditInstruction") < ids.index("modalCopyEditInstructionBtn")
+    assert ids.index("modalCopyEditInstructionBtn") < ids.index("modalFullPromptViewer")
+    assert ids.index("modalFullPromptViewer") < ids.index("modalFullPromptText")
+    assert ids.index("modalFullPromptText") < ids.index("modalCopyFullPromptBtn")
+    assert "复制微调指令" in html
+    assert "查看发给模型的完整提示词" in html
+    assert "复制完整提示词" in html
+
+    script = (STATIC_DIR / "studio.js").read_text(encoding="utf-8")
+    assert "BatchController.computeComparePromptState" in script
+    assert 'document.getElementById("modalFullPromptViewer")' in script
+
+
 def test_file_input_accept_and_copy_include_heic(
     ui_client: TestClient, auth_headers: dict[str, str]
 ) -> None:

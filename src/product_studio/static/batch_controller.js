@@ -172,6 +172,22 @@
     return length >= maxLength - 200 ? `${length} / ${maxLength}` : "";
   }
 
+  function computeComparePromptState({ prompt, edit_instruction } = {}) {
+    const promptText = typeof prompt === "string" ? prompt : "";
+    const editInstructionText =
+      typeof edit_instruction === "string" ? edit_instruction : "";
+    const hasPrompt = promptText.length > 0;
+    const hasEditInstruction = editInstructionText.length > 0;
+    return {
+      visible: hasPrompt || hasEditInstruction,
+      showEditInstruction: hasEditInstruction,
+      editInstructionText,
+      showInitialPrompt: !hasEditInstruction && hasPrompt,
+      showFullPromptDisclosure: hasEditInstruction && hasPrompt,
+      promptText: hasPrompt ? promptText : "",
+    };
+  }
+
   function computeMobileDockState({ activeTab = "batch", batchCount = 0 } = {}) {
     return {
       visible: activeTab === "batch" && Number(batchCount) > 0,
@@ -1569,6 +1585,7 @@
     isPromptModified,
     computePromptDisclosureState,
     formatEditInstructionLengthWarning,
+    computeComparePromptState,
     computeMobileDockState,
     formatUsd,
     formatCompactBalanceLabel,

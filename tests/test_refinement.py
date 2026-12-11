@@ -189,15 +189,18 @@ def test_refinement_uses_the_raw_parent_and_retained_source_image(
     assert submitted.size == "auto"
     assert submitted.output_format == "png"
     assert (submitted.model, submitted.quality) == (root["model"], "low")
-    assert "Image 1" in submitted.prompt
-    assert "Image 2" in submitted.prompt
-    assert (
-        submitted.prompt.index("Image 2")
-        < submitted.prompt.index("Restore the box edge.")
-        < submitted.prompt.index(root["prompt"])
+    assert submitted.prompt == (
+        "Image 1 is the current Product Image Revision to edit. Preserve its "
+        "unaffected regions, lighting, framing, and already-corrected areas. "
+        "Image 2 is the original Source Image. Consult it only to restore lost "
+        "or degraded details, packaging edges, badges, logos, or authentic text.\n\n"
+        "Current Edit Instruction (highest priority):\n"
+        "Restore the box edge.\n\n"
+        "Guardrails (yield to the current Edit Instruction on conflict): preserve "
+        "packaging and badges, never outpaint cropped edges, and do not invent or "
+        "rewrite authentic text."
     )
-    assert "takes priority" in submitted.prompt
-    assert submitted.prompt.endswith(root["prompt"])
+    assert root["prompt"] not in submitted.prompt
 
     assert revision["id"] != root["id"]
     assert revision["root_id"] == revision["parent_id"] == root["id"]
@@ -314,8 +317,7 @@ def test_refinement_falls_back_to_legacy_product_image_and_fidelity_rules(
     )
     assert submitted.images[0].filename == root["filename"]
     assert submitted.images[0].mime_type == root["mime"]
-    assert "never outpaint cropped edges" in submitted.prompt
-    assert "#FFFFFF" in submitted.prompt
+    assert "#FFFFFF" not in submitted.prompt
     assert root["prompt"] not in submitted.prompt
     if source_state == "retained":
         source = client.get(root["source_url"], headers=api_env).content
@@ -325,7 +327,16 @@ def test_refinement_falls_back_to_legacy_product_image_and_fidelity_rules(
     else:
         assert len(submitted.images) == 1
         assert "Image 2" not in submitted.prompt
+        assert submitted.prompt.startswith(
+            "Edit the supplied Product Image locally. Preserve its unaffected "
+            "regions, lighting, framing, and already-corrected areas."
+        )
         assert "source_url" not in revision
+    assert (
+        "Guardrails (yield to the current Edit Instruction on conflict): "
+        "preserve packaging and badges, never outpaint cropped edges, "
+        "and do not invent or rewrite authentic text."
+    ) in submitted.prompt
     assert revision["source_id"] == legacy.get("source_id")
     assert revision["root_id"] == revision["parent_id"] == root["id"]
     assert revision["export_size"] == export_size
@@ -424,7 +435,7 @@ def test_refinement_branches_and_submits_only_the_current_edit_instruction(
     assert sent.images[0].image_bytes == second_raw
     assert "Brighten the artwork." not in sent.prompt
     assert "Clean the bottom corner." in sent.prompt
-    assert sent.prompt.endswith(root["prompt"])
+    assert root["prompt"] not in sent.prompt
     assert (sent.model, sent.quality) == ("gpt-image-2.6-flare", "high")
     assert continued["parent_id"] == second["id"]
     assert continued["root_id"] == root["id"]

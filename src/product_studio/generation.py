@@ -415,9 +415,7 @@ def _extract_upstream_error_detail(response: UpstreamImageEditResponse) -> str:
     return error_detail
 
 
-def assemble_refinement_prompt(
-    edit_instruction: str, root_prompt: str, *, has_source: bool
-) -> str:
+def assemble_refinement_prompt(edit_instruction: str, *, has_source: bool) -> str:
     if has_source:
         roles = (
             "Image 1 is the current Product Image Revision to edit. Preserve its "
@@ -430,16 +428,13 @@ def assemble_refinement_prompt(
             "Edit the supplied Product Image locally. Preserve its unaffected "
             "regions, lighting, framing, and already-corrected areas."
         )
-    prompt = (
+    return (
         f"{roles}\n\n"
         f"Current Edit Instruction (highest priority):\n{edit_instruction}\n\n"
-        "Low-priority style and fidelity baseline. The current Edit Instruction "
-        "takes priority on conflict. Use the baseline only as a reference and do not "
-        "regenerate unaffected regions. Keep the background #FFFFFF, preserve "
-        "packaging and badges, never outpaint cropped edges, and do not invent "
-        "or rewrite authentic text."
+        "Guardrails (yield to the current Edit Instruction on conflict): preserve "
+        "packaging and badges, never outpaint cropped edges, and do not invent or "
+        "rewrite authentic text."
     )
-    return f"{prompt}\n{root_prompt}" if root_prompt else prompt
 
 
 def _read_edit_image(path: Path | None, mime_type: str) -> UpstreamEditImage | None:
@@ -555,12 +550,6 @@ class ProductImageGenerator:
             source_id,
         )
 
-        root = (
-            parent
-            if root_id == parent_id
-            else await asyncio.to_thread(self._image_store.get_revision_record, root_id)
-        )
-        root_prompt = root.get("prompt") if root is not None else None
         parent_model = MODELS_BY_ID.get(str(parent.get("model")))
         parent_quality = parent.get("quality")
         export_size = parent.get("export_size")
@@ -587,7 +576,6 @@ class ProductImageGenerator:
             ),
             prompt=assemble_refinement_prompt(
                 edit_instruction,
-                root_prompt.strip() if isinstance(root_prompt, str) else "",
                 has_source=source_image is not None,
             ),
             size="auto",
