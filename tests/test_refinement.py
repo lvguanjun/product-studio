@@ -24,6 +24,12 @@ from product_studio.generation import (
 )
 from product_studio.upstream_gate import UpstreamGate, UpstreamGateConfig
 
+_REFINEMENT_GUARDRAILS = (
+    "Guardrails (yield to the current Edit Instruction on conflict): preserve "
+    "packaging and badges, never outpaint cropped edges, and do not invent or "
+    "rewrite authentic text."
+)
+
 
 def _cropped_product_png(color: str = "navy") -> bytes:
     image = Image.new("RGB", (160, 100), "white")
@@ -196,9 +202,7 @@ def test_refinement_uses_the_raw_parent_and_retained_source_image(
         "or degraded details, packaging edges, badges, logos, or authentic text.\n\n"
         "Current Edit Instruction (highest priority):\n"
         "Restore the box edge.\n\n"
-        "Guardrails (yield to the current Edit Instruction on conflict): preserve "
-        "packaging and badges, never outpaint cropped edges, and do not invent or "
-        "rewrite authentic text."
+        f"{_REFINEMENT_GUARDRAILS}"
     )
     assert root["prompt"] not in submitted.prompt
 
@@ -332,11 +336,7 @@ def test_refinement_falls_back_to_legacy_product_image_and_fidelity_rules(
             "regions, lighting, framing, and already-corrected areas."
         )
         assert "source_url" not in revision
-    assert (
-        "Guardrails (yield to the current Edit Instruction on conflict): "
-        "preserve packaging and badges, never outpaint cropped edges, "
-        "and do not invent or rewrite authentic text."
-    ) in submitted.prompt
+    assert _REFINEMENT_GUARDRAILS in submitted.prompt
     assert revision["source_id"] == legacy.get("source_id")
     assert revision["root_id"] == revision["parent_id"] == root["id"]
     assert revision["export_size"] == export_size

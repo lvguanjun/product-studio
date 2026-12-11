@@ -1555,11 +1555,11 @@ function renderCompareModalForBatch(item, revisionId = item.activeRevisionId) {
   });
 }
 
-function copyPromptWithSelection(promptElement) {
+function copyElementTextWithSelection(textElement) {
   const selection = window.getSelection();
   if (!selection) return false;
   const range = document.createRange();
-  range.selectNodeContents(promptElement);
+  range.selectNodeContents(textElement);
   selection.removeAllRanges();
   selection.addRange(range);
   try {
@@ -1569,13 +1569,13 @@ function copyPromptWithSelection(promptElement) {
   }
 }
 
-async function copyComparePrompt(elementId = "modalPromptText", label = "提示词") {
-  const promptElement = document.getElementById(elementId);
-  if (!promptElement || !promptElement.textContent) return;
+async function copyCompareText(elementId, label) {
+  const textElement = document.getElementById(elementId);
+  if (!textElement || !textElement.textContent) return;
   try {
     if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(promptElement.textContent);
-    } else if (!copyPromptWithSelection(promptElement)) {
+      await navigator.clipboard.writeText(textElement.textContent);
+    } else if (!copyElementTextWithSelection(textElement)) {
       throw new Error("Copy unavailable");
     }
     showToast(`已复制${label}`);
